@@ -1,4 +1,4 @@
-use crate::kad::{KadId, md4};
+use crate::kad::KadId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -72,6 +72,7 @@ impl SharedLibrary {
 #[derive(Debug)]
 pub enum ShareError {
     EmptyPath,
+    InvalidBlockRange,
     CurrentDir(std::io::Error),
     Canonicalize {
         path: PathBuf,
@@ -107,6 +108,7 @@ pub enum ShareError {
 impl std::fmt::Display for ShareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidBlockRange => write!(f, "invalid shared file block range"),
             Self::EmptyPath => write!(f, "share root path must not be empty"),
             Self::CurrentDir(_) => write!(f, "failed to resolve current working directory"),
             Self::Canonicalize { path, .. } => {
@@ -151,6 +153,7 @@ impl std::error::Error for ShareError {
             Self::ReadFile { source, .. } => Some(source),
             Self::ReadDir { source, .. } => Some(source),
             Self::EmptyPath
+            | Self::InvalidBlockRange
             | Self::UnsafeRoot(_)
             | Self::OverlappingRoots { .. }
             | Self::OutsideRoot { .. } => None,
@@ -211,7 +214,7 @@ pub fn enumerate_shared_files(roots: &[SharedRoot]) -> Result<Vec<SharedFile>> {
 pub fn index_shared_files(roots: &[SharedRoot]) -> Result<SharedLibrary> {
     let mut library = SharedLibrary::default();
     for file in enumerate_shared_files(roots)? {
-        let file_hash_md4_hex = hash_file_md4(&file.canonical_path)?.to_hex_lower();
+        let file_hash_md4_hex = hash_file_ed2k(&file.canonical_path)?.to_hex_lower();
         insert_library_file(&mut library, file, file_hash_md4_hex);
     }
     Ok(library)
@@ -268,7 +271,7 @@ pub async fn load_or_rebuild_shared_library(
                 );
             }
             hashed_entries += 1;
-            let hash = hash_file_md4(&file.canonical_path)?.to_hex_lower();
+            let hash = hash_file_ed2k(&file.canonical_path)?.to_hex_lower();
             tracing::info!(
                 path = %file.relative_path.display(),
                 hash = %hash,
@@ -298,11 +301,10 @@ pub async fn load_or_rebuild_shared_library(
 }
 
 pub fn read_shared_block(file: &SharedLibraryFile, start: u64, end: u64) -> Result<Vec<u8>> {
-    if end < start || end >= file.file_size {
-        return Err(ShareError::OutsideRoot {
-            path: file.canonical_path.clone(),
-            root: file.canonical_path.clone(),
-        });
+    let (end_exclusive, len) = crate::download::protocol::checked_block_range(start, end)
+        .map_err(|_| ShareError::InvalidBlockRange)?;
+    if end_exclusive > file.file_size {
+        return Err(ShareError::InvalidBlockRange);
     }
 
     let mut handle =
@@ -316,7 +318,6 @@ pub fn read_shared_block(file: &SharedLibraryFile, start: u64, end: u64) -> Resu
             path: file.canonical_path.clone(),
             source,
         })?;
-    let len = end.saturating_sub(start).saturating_add(1) as usize;
     let mut buf = vec![0u8; len];
     handle
         .read_exact(&mut buf)
@@ -420,15 +421,16 @@ fn canonicalize_runtime_dir(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn hash_file_md4(path: &Path) -> Result<KadId> {
+fn hash_file_ed2k(path: &Path) -> Result<KadId> {
     let mut file = std::fs::File::open(path).map_err(|source| ShareError::OpenFile {
         path: path.to_path_buf(),
         source,
     })?;
-    let digest = md4::digest_reader(&mut file).map_err(|source| ShareError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let digest =
+        crate::download::hash::file_id(&mut file).map_err(|source| ShareError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
     Ok(KadId(digest))
 }
 
@@ -483,8 +485,13 @@ fn modified_subsec_nanos(metadata: &std::fs::Metadata) -> u32 {
         .map_or(0, |dur| dur.subsec_nanos())
 }
 
+// Older caches stored flat MD4 even for multipart files.
+const ED2K_CACHE_VERSION: u8 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SharedLibraryCache {
+    #[serde(default)]
+    hash_version: u8,
     entries: HashMap<PathBuf, SharedLibraryCacheEntry>,
 }
 
@@ -502,7 +509,8 @@ async fn load_index_cache(path: &Path) -> Option<SharedLibraryCache> {
         Err(_) => return None,
     };
     match serde_json::from_slice::<SharedLibraryCache>(&bytes) {
-        Ok(cache) => Some(cache),
+        Ok(cache) if cache.hash_version == ED2K_CACHE_VERSION => Some(cache),
+        Ok(_) => None,
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "shared library cache parse failed; rebuilding");
             None
@@ -512,6 +520,7 @@ async fn load_index_cache(path: &Path) -> Option<SharedLibraryCache> {
 
 async fn store_index_cache(path: &Path, entries: &HashMap<PathBuf, SharedLibraryCacheEntry>) {
     let cache = SharedLibraryCache {
+        hash_version: ED2K_CACHE_VERSION,
         entries: entries.clone(),
     };
     let bytes = match serde_json::to_vec_pretty(&cache) {
@@ -596,7 +605,7 @@ fn is_known_unsafe_system_root(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_share_roots, enumerate_shared_files, index_shared_files,
+        ShareError, canonicalize_share_roots, enumerate_shared_files, index_shared_files,
         load_or_rebuild_shared_library, read_shared_block,
     };
 
@@ -745,6 +754,16 @@ mod tests {
         let block = read_shared_block(&library.files()[0], 4, 9).expect("read block");
 
         assert_eq!(block, b"456789");
+        // Even callers bypassing the wire decoder must validate before opening.
+        let mut stale = library.files()[0].clone();
+        std::fs::remove_file(&stale.canonical_path).unwrap();
+        stale.file_size = u64::MAX;
+        for end in [crate::download::protocol::MAX_BLOCK_LEN, u64::MAX] {
+            assert!(matches!(
+                read_shared_block(&stale, 0, end),
+                Err(ShareError::InvalidBlockRange)
+            ));
+        }
     }
 
     #[tokio::test]
@@ -769,6 +788,15 @@ mod tests {
         assert_eq!(first.stats.hashed_entries, 1);
         assert_eq!(second.stats.reused_entries, 1);
         assert_eq!(second.stats.hashed_entries, 0);
+
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("hash_version");
+        std::fs::write(&cache, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let refreshed = load_or_rebuild_shared_library(&roots, &cache)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.stats.hashed_entries, 1);
     }
 
     #[tokio::test]

@@ -5,6 +5,15 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-15 — Transfer integrity and SAM stream acceptance on `feature/transfer-integrity-sam`.
+  - Reject oversized upload ranges before file access. Close the stream when content is unavailable. Real zero-filled files still transfer.
+  - Check the peer, exact range and active lease before writing. Keep the lease on write failure and count in-flight bytes separately.
+  - Verify size and eD2k ID before publishing or recording downloads, including interrupted renames and cross-device copies. Keep failed partials in the error state for inspection.
+  - Sharing, downloads and fixtures now use 9,728,000-byte eD2k parts. The old share cache rebuilds automatically. Regenerate multipart fixtures and requeue downloads that used the old flat MD4 ID.
+  - Read the SAM peer line after STREAM STATUS and preserve buffered transfer data. Apply the setup timeout before waiting for a peer.
+  - Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 227 tests across all targets and features, and the offline KAD smoke test.
+  - Next, check interoperability with a live SAM bridge and aMule. Follow up on cancellation during TCP datagram reads and KAD endpoint updates.
+
 - 2026-04-01: Added debug endpoint second-factor enforcement for implemented `/api/v1/debug/*` routes.
   - startup now creates/loads `data/debug.token` alongside `data/api.token`
   - `/api/v1/debug/*` now requires both bearer auth and `X-Debug-Token`

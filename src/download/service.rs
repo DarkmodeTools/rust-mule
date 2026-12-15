@@ -841,7 +841,7 @@ async fn run_service(
                         block,
                         reply,
                     } => {
-                        let result = mark_block_received(&mut downloads, part_number, &peer_id, block).await;
+                        let result = mark_block_received(&mut downloads, part_number, &peer_id, block, None).await;
                         let _ = try_finalize_completed_downloads(
                             &mut downloads,
                             &incoming_dir,
@@ -856,7 +856,7 @@ async fn run_service(
                             recovered_on_start,
                             pipeline_stats,
                         );
-                        let _ = reply.send(result);
+                        let _ = reply.send(completion_result(result, &downloads));
                     }
                     DownloadCommand::MarkBlockFailed {
                         part_number,
@@ -916,7 +916,7 @@ async fn run_service(
                             recovered_on_start,
                             pipeline_stats,
                         );
-                        let _ = reply.send(result);
+                        let _ = reply.send(completion_result(result, &downloads));
                     }
                     DownloadCommand::Shutdown { reply } => {
                         let _ = reply.send(());
@@ -1244,21 +1244,33 @@ async fn mark_block_received(
     part_number: u16,
     peer_id: &str,
     block: BlockRange,
+    data: Option<&[u8]>,
 ) -> Result<DownloadSummary> {
     let d = downloads
         .get_mut(&part_number)
         .ok_or(DownloadError::NotFound(part_number))?;
-    if !release_lease(d, peer_id, block) {
+    if !matches!(d.met.state, PartState::Queued | PartState::Downloading)
+        || block.end >= d.met.file_size
+    {
         return Err(DownloadError::InvalidInput(
-            "block is not leased by this peer".to_string(),
+            "download cannot accept this block".into(),
         ));
     }
+    let now = Instant::now();
+    let lease = d
+        .leases
+        .iter()
+        .position(|l| l.peer_id == peer_id && l.range == block && l.deadline > now)
+        .ok_or_else(|| DownloadError::InvalidInput("block is not leased by this peer".into()))?;
+
+    // Only this actor mutates leases. Keep the reservation on I/O failure.
+    if let Some(bytes) = data {
+        persist_part_block(&d.part_path, block.start, bytes).await?;
+    }
+    d.leases.remove(lease);
     remove_inflight(&mut d.met.inflight_ranges, block.start, block.end);
 
-    d.met.downloaded_bytes = d
-        .met
-        .file_size
-        .saturating_sub(total_missing(&d.met.missing_ranges));
+    d.met.downloaded_bytes = received_bytes(&d.met);
     d.transfer_rate
         .note_bytes(block.end.saturating_sub(block.start).saturating_add(1));
     if d.met.missing_ranges.is_empty() && d.met.inflight_ranges.is_empty() {
@@ -1300,10 +1312,7 @@ async fn mark_block_failed(
     } else {
         PartState::Queued
     };
-    d.met.downloaded_bytes = d
-        .met
-        .file_size
-        .saturating_sub(total_missing(&d.met.missing_ranges));
+    d.met.downloaded_bytes = received_bytes(&d.met);
     d.met.updated_unix_secs = now_secs();
     d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
     save_part_met(&d.met_path, &d.met).await?;
@@ -1343,10 +1352,7 @@ async fn peer_disconnected(
             if d.met.state == PartState::Downloading {
                 d.met.state = PartState::Queued;
             }
-            d.met.downloaded_bytes = d
-                .met
-                .file_size
-                .saturating_sub(total_missing(&d.met.missing_ranges));
+            d.met.downloaded_bytes = received_bytes(&d.met);
             d.met.updated_unix_secs = now_secs();
             d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
             save_part_met(&d.met_path, &d.met).await?;
@@ -1387,10 +1393,7 @@ async fn process_timeouts(
             if d.met.state == PartState::Downloading {
                 d.met.state = PartState::Queued;
             }
-            d.met.downloaded_bytes = d
-                .met
-                .file_size
-                .saturating_sub(total_missing(&d.met.missing_ranges));
+            d.met.downloaded_bytes = received_bytes(&d.met);
             d.met.updated_unix_secs = now_secs();
             d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
             save_part_met(&d.met_path, &d.met).await?;
@@ -1410,8 +1413,6 @@ async fn ingest_inbound_packet(
         .get(&part_number)
         .ok_or(DownloadError::NotFound(part_number))?;
     let expected_hash = parse_hex_hash(&d.met.file_hash_md4_hex)?;
-    let part_path = d.part_path.clone();
-    let file_size = d.met.file_size;
 
     let (block, block_data) = match packet.opcode {
         protocol::OP_SENDINGPART => {
@@ -1480,14 +1481,7 @@ async fn ingest_inbound_packet(
             )));
         }
     };
-    if block.end >= file_size {
-        return Err(DownloadError::InvalidInput(format!(
-            "inbound block out of file range: end={} file_size={}",
-            block.end, file_size
-        )));
-    }
-    persist_part_block(&part_path, block.start, &block_data).await?;
-    mark_block_received(downloads, part_number, peer_id, block).await
+    mark_block_received(downloads, part_number, peer_id, block, Some(&block_data)).await
 }
 
 async fn persist_part_block(path: &Path, start: u64, data: &[u8]) -> Result<()> {
@@ -1598,6 +1592,30 @@ fn make_status(
     }
 }
 
+// The actor finalizes before replying. Do not return a stale 100% summary
+// if verification failed after the last write.
+fn completion_result(
+    result: Result<DownloadSummary>,
+    downloads: &std::collections::BTreeMap<u16, ManagedDownload>,
+) -> Result<DownloadSummary> {
+    let mut summary = result?;
+    if summary.state == PartState::Completing {
+        match downloads.get(&summary.part_number) {
+            Some(d) if d.met.state == PartState::Error => {
+                return Err(DownloadError::InvalidInput(
+                    d.met
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "download verification failed".into()),
+                ));
+            }
+            None => summary.state = PartState::Completed,
+            _ => {}
+        }
+    }
+    Ok(summary)
+}
+
 async fn finalize_completed_downloads(
     downloads: &mut std::collections::BTreeMap<u16, ManagedDownload>,
     incoming_dir: &Path,
@@ -1619,8 +1637,16 @@ async fn finalize_completed_downloads(
         if !d.met.missing_ranges.is_empty() || !d.met.inflight_ranges.is_empty() {
             continue;
         }
-        if d.met.downloaded_bytes != d.met.file_size {
-            d.met.last_error = Some("completion size mismatch".to_string());
+        let verified = if d.met.downloaded_bytes != d.met.file_size {
+            Err(DownloadError::InvalidInput(
+                "completion size mismatch".into(),
+            ))
+        } else {
+            finalize_single_download(d, incoming_dir).await
+        };
+        if let Err(err) = verified {
+            tracing::warn!(part_number, error = %err, "retaining incomplete download");
+            d.met.last_error = Some(err.to_string());
             d.met.state = PartState::Error;
             d.met.updated_unix_secs = now_secs();
             save_part_met(&d.met_path, &d.met).await?;
@@ -1628,7 +1654,6 @@ async fn finalize_completed_downloads(
             continue;
         }
 
-        finalize_single_download(d, incoming_dir).await?;
         persist_known_entry(d, known_met_path, known_keys).await?;
         d.met.state = PartState::Completed;
         d.met.updated_unix_secs = now_secs();
@@ -1687,50 +1712,126 @@ async fn persist_known_entry(
 
 async fn finalize_single_download(d: &ManagedDownload, incoming_dir: &Path) -> Result<()> {
     let safe_file_name = sanitize_download_file_name(&d.met.file_name)?;
-    if !d.part_path.exists() {
-        if incoming_file_exists(incoming_dir, &safe_file_name, d.met.part_number).await {
+    let expected = parse_hex_hash(&d.met.file_hash_md4_hex)?;
+    if !tokio::fs::try_exists(&d.part_path)
+        .await
+        .map_err(|source| DownloadStoreError::ReadFile {
+            path: d.part_path.clone(),
+            source,
+        })?
+    {
+        // A crash can leave a completed rename with the old .part.met.
+        if matching_incoming_file(
+            incoming_dir,
+            &safe_file_name,
+            d.met.part_number,
+            d.met.file_size,
+            expected,
+        )
+        .await?
+        {
             return Ok(());
         }
-        return Err(DownloadError::InvalidInput(format!(
-            "cannot finalize missing part file: {}",
-            d.part_path.display()
-        )));
+        return Err(DownloadError::InvalidInput(
+            "no verified file for interrupted completion".into(),
+        ));
+    }
+    if !file_matches(&d.part_path, d.met.file_size, expected).await? {
+        return Err(DownloadError::InvalidInput(
+            "download size or eD2k hash mismatch".into(),
+        ));
     }
     let target = unique_incoming_path(incoming_dir, &safe_file_name, d.met.part_number).await?;
     match tokio::fs::rename(&d.part_path, &target).await {
         Ok(_) => Ok(()),
-        Err(rename_err) => {
-            tokio::fs::copy(&d.part_path, &target)
-                .await
-                .map_err(|source| DownloadStoreError::Copy {
-                    from: d.part_path.clone(),
-                    to: target.clone(),
-                    source,
-                })?;
-            tokio::fs::remove_file(&d.part_path)
-                .await
-                .map_err(|source| {
-                    if let Err(cleanup_error) = std::fs::remove_file(&target) {
-                        tracing::warn!(
-                            path = %target.display(),
-                            error = %cleanup_error,
-                            "failed to clean copied finalize target after source-remove error"
-                        );
-                    }
-                    DownloadStoreError::WriteFile {
-                        path: d.part_path.clone(),
-                        source,
-                    }
-                })?;
-            tracing::warn!(
-                source = %d.part_path.display(),
-                target = %target.display(),
-                error = %rename_err,
-                "rename during finalize failed; used copy/remove fallback"
-            );
-            Ok(())
+        Err(source) if source.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_verified_download(&d.part_path, &target, d.met.file_size, expected).await
         }
+        Err(source) => Err(DownloadStoreError::Rename {
+            from: d.part_path.clone(),
+            to: target,
+            source,
+        }
+        .into()),
     }
+}
+
+// A cross-device rename needs a separate copy. Only expose the final
+// filename once the destination file itself has passed verification.
+async fn copy_verified_download(
+    part: &Path,
+    target: &Path,
+    size: u64,
+    expected: [u8; 16],
+) -> Result<()> {
+    let mut nonce = [0_u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|err| DownloadStoreError::WriteFile {
+        path: target.to_owned(),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+    let staging = target.with_file_name(format!(
+        ".rust-mule-{:032x}.part",
+        u128::from_le_bytes(nonce)
+    ));
+    let mut input =
+        tokio::fs::File::open(part)
+            .await
+            .map_err(|source| DownloadStoreError::ReadFile {
+                path: part.to_owned(),
+                source,
+            })?;
+    let mut output = tokio::fs::File::create_new(&staging)
+        .await
+        .map_err(|source| DownloadStoreError::WriteFile {
+            path: staging.clone(),
+            source,
+        })?;
+    let copied = async {
+        tokio::io::copy(&mut input, &mut output).await?;
+        output.flush().await?;
+        output.sync_all().await
+    }
+    .await;
+    drop(input);
+    drop(output);
+    let published: Result<()> = async {
+        copied.map_err(|source| DownloadStoreError::Copy {
+            from: part.to_owned(),
+            to: staging.clone(),
+            source,
+        })?;
+        if !file_matches(&staging, size, expected).await? {
+            return Err(DownloadError::InvalidInput(
+                "copied download size or eD2k hash mismatch".into(),
+            ));
+        }
+        tokio::fs::rename(&staging, target)
+            .await
+            .map_err(|source| DownloadStoreError::Rename {
+                from: staging.clone(),
+                to: target.to_owned(),
+                source,
+            })?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = published {
+        if let Err(cleanup) = tokio::fs::remove_file(&staging).await {
+            tracing::warn!(error = %cleanup, "failed to clean up staged download");
+        }
+        return Err(err);
+    }
+    if let Err(source) = tokio::fs::remove_file(part).await {
+        if let Err(cleanup) = tokio::fs::remove_file(target).await {
+            tracing::warn!(error = %cleanup, "failed to roll back copied download");
+        }
+        return Err(DownloadStoreError::WriteFile {
+            path: part.to_owned(),
+            source,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn delete_download_metadata_only(
@@ -1803,31 +1904,55 @@ async fn unique_incoming_path(
     }
 }
 
-async fn incoming_file_exists(incoming_dir: &Path, file_name: &str, part_number: u16) -> bool {
-    let base = incoming_dir.join(file_name);
-    if tokio::fs::try_exists(&base).await.unwrap_or(false) {
-        return true;
-    }
-    let fallback_prefix = format!("{file_name}.{part_number:03}.completed");
-    let Ok(mut read_dir) = tokio::fs::read_dir(incoming_dir).await else {
-        return false;
+async fn file_matches(path: &Path, size: u64, expected: [u8; 16]) -> Result<bool> {
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let meta = std::fs::symlink_metadata(&owned)?;
+        if !meta.is_file() || meta.len() != size {
+            return Ok(false);
+        }
+        let file = std::fs::File::open(owned)?;
+        Ok(crate::download::hash::file_id(file)? == expected)
+    })
+    .await?
+    .map_err(|source| {
+        DownloadStoreError::ReadFile {
+            path: path.to_owned(),
+            source,
+        }
+        .into()
+    })
+}
+
+async fn matching_incoming_file(
+    incoming_dir: &Path,
+    file_name: &str,
+    part_number: u16,
+    size: u64,
+    expected: [u8; 16],
+) -> Result<bool> {
+    let fallback = format!("{file_name}.{part_number:03}.completed");
+    let numbered = format!("{fallback}.");
+    let read_error = |source| DownloadStoreError::ReadDir {
+        path: incoming_dir.to_owned(),
+        source,
     };
-    loop {
-        let Ok(next) = read_dir.next_entry().await else {
-            return false;
-        };
-        let Some(entry) = next else {
-            break;
-        };
+    let mut entries = tokio::fs::read_dir(incoming_dir)
+        .await
+        .map_err(read_error)?;
+    while let Some(entry) = entries.next_entry().await.map_err(read_error)? {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == fallback_prefix || name_str.starts_with(&format!("{fallback_prefix}.")) {
-            return true;
+        let Some(name) = name.to_str() else { continue };
+        let candidate = name == file_name
+            || name == fallback
+            || name
+                .strip_prefix(&numbered)
+                .is_some_and(|suffix| suffix.parse::<u32>().is_ok());
+        if candidate && file_matches(&entry.path(), size, expected).await? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 async fn load_known_keys_resilient(
@@ -1907,6 +2032,12 @@ fn sanitize_download_file_name(input: &str) -> Result<String> {
             "file_name must be a plain file name".to_string(),
         )),
     }
+}
+
+fn received_bytes(met: &PartMet) -> u64 {
+    met.file_size
+        .saturating_sub(total_missing(&met.missing_ranges))
+        .saturating_sub(total_missing(&met.inflight_ranges))
 }
 
 fn total_missing(ranges: &[ByteRange]) -> u64 {
@@ -2475,6 +2606,206 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    const HELLO_HASH: &str = "866437cb7a794bce2b727acc0362ee27";
+
+    fn hello_download() -> CreateDownloadRequest {
+        CreateDownloadRequest {
+            file_name: "sample.bin".into(),
+            file_size: 5,
+            file_hash_md4_hex: HELLO_HASH.into(),
+        }
+    }
+
+    fn part_packet(start: u64, data: &[u8]) -> InboundPacket {
+        InboundPacket {
+            opcode: protocol::OP_SENDINGPART,
+            payload: protocol::encode_sendingpart_payload(
+                hex_hash(HELLO_HASH),
+                start,
+                start + data.len() as u64,
+                data,
+            )
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_responses_never_change_the_part_or_consume_a_valid_lease() {
+        let root = temp_dir("lease");
+        let cfg = DownloadServiceConfig::from_data_dir(&root);
+        let (handle, _, join) = start_service(cfg.clone()).await.unwrap();
+        let id = handle
+            .create_download(hello_download())
+            .await
+            .unwrap()
+            .part_number;
+        let path = part_path_for_part(&cfg.download_dir, id);
+        handle
+            .reserve_blocks_for_peer(id, "a".into(), 2, 3)
+            .await
+            .unwrap();
+        let got = handle
+            .ingest_inbound_packet(id, "a".into(), part_packet(0, b"hel"))
+            .await
+            .unwrap();
+        assert_eq!(got.downloaded_bytes, 3);
+        for (peer, packet) in [
+            ("a", part_packet(0, b"bad")), // duplicate
+            ("b", part_packet(3, b"xx")),  // wrong peer
+            ("a", part_packet(2, b"xxx")), // overlapping range
+        ] {
+            assert!(
+                handle
+                    .ingest_inbound_packet(id, peer.into(), packet)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"hel\0\0");
+            assert_eq!(handle.list().await.unwrap()[0].inflight_ranges, 1);
+        }
+        assert_eq!(handle.peer_disconnected("a".into()).await.unwrap(), 1);
+        assert!(
+            handle
+                .ingest_inbound_packet(id, "a".into(), part_packet(3, b"lo"))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hel\0\0");
+        handle.shutdown().await.unwrap();
+        join.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_write_keeps_reservation_and_expired_lease_cannot_write() {
+        let dir = temp_dir("expired");
+        std::fs::create_dir(&dir).unwrap();
+        let mut downloads = std::collections::BTreeMap::new();
+        let id = create_download(&mut downloads, &dir, hello_download())
+            .await
+            .unwrap()
+            .part_number;
+        reserve_blocks(
+            &mut downloads,
+            &mut DownloadPipelineStats::default(),
+            id,
+            "a".into(),
+            1,
+            5,
+        )
+        .await
+        .unwrap();
+        let path = part_path_for_part(&dir, id);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            ingest_inbound_packet(&mut downloads, id, "a", part_packet(0, b"hello")).await,
+            Err(DownloadError::Store(_))
+        ));
+        assert_eq!(downloads[&id].leases.len(), 1);
+        std::fs::write(&path, b"prior").unwrap();
+        downloads.get_mut(&id).unwrap().leases[0].deadline = Instant::now();
+        assert!(
+            ingest_inbound_packet(&mut downloads, id, "a", part_packet(0, b"hello"))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"prior");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_fallback_only_publishes_a_verified_copy() {
+        let root = temp_dir("verified-copy");
+        let incoming = root.join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let part = root.join("001.part");
+        let target = incoming.join("hello.bin");
+        let expected = hex_hash(HELLO_HASH);
+        std::fs::write(&part, b"wrong").unwrap();
+        assert!(
+            copy_verified_download(&part, &target, 5, expected)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&part).unwrap(), b"wrong");
+        assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+
+        std::fs::write(&part, b"hello").unwrap();
+        copy_verified_download(&part, &target, 5, expected)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        assert!(!part.exists());
+        assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_completion_stays_out_of_incoming_and_known_even_after_restart() {
+        let root = temp_dir("mismatch");
+        let cfg = DownloadServiceConfig::from_data_dir(&root);
+        let (handle, _, join) = start_service(cfg.clone()).await.unwrap();
+        let id = handle
+            .create_download(hello_download())
+            .await
+            .unwrap()
+            .part_number;
+        handle.reserve_blocks(id, 1, 5).await.unwrap();
+        let result = handle
+            .ingest_inbound_packet(id, "local".into(), part_packet(0, &[0; 5]))
+            .await;
+        assert!(result.unwrap_err().to_string().contains("hash mismatch"));
+        handle.shutdown().await.unwrap();
+        join.await.unwrap().unwrap();
+
+        let (handle, _, join) = start_service(cfg.clone()).await.unwrap();
+        let list = handle.list().await.unwrap();
+        assert_eq!(list[0].state, PartState::Error);
+        assert!(
+            list[0]
+                .last_error
+                .as_ref()
+                .unwrap()
+                .contains("hash mismatch")
+        );
+        assert!(part_path_for_part(&cfg.download_dir, id).is_file());
+        assert!(!cfg.incoming_dir.join("sample.bin").exists());
+        assert!(
+            load_known_met_entries(&cfg.known_met_path)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        handle.shutdown().await.unwrap();
+        join.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_checks_content_even_when_a_matching_name_already_exists() {
+        let root = temp_dir("existing");
+        std::fs::create_dir(&root).unwrap();
+        let expected = hex_hash(HELLO_HASH);
+        std::fs::write(root.join("sample.bin"), b"other").unwrap();
+        assert!(
+            !matching_incoming_file(&root, "sample.bin", 1, 5, expected)
+                .await
+                .unwrap()
+        );
+        std::fs::write(root.join("sample.bin.001.completed.1"), b"hello").unwrap();
+        assert!(
+            matching_incoming_file(&root, "sample.bin", 1, 5, expected)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !matching_incoming_file(&root, "sample.bin", 1, 4, expected)
+                .await
+                .unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn ingest_sendingpart_marks_reserved_block_received() {
         let root = temp_dir("ingest");
@@ -2531,7 +2862,7 @@ mod tests {
             .create_download(CreateDownloadRequest {
                 file_name: "ingest-compressed.bin".to_string(),
                 file_size: 5,
-                file_hash_md4_hex: "0123456789abcdef0123456789abcdef".to_string(),
+                file_hash_md4_hex: HELLO_HASH.to_string(),
             })
             .await
             .expect("create");
@@ -2547,7 +2878,7 @@ mod tests {
             0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15,
         ];
         let mut payload = Vec::new();
-        payload.extend_from_slice(&hex_hash("0123456789abcdef0123456789abcdef"));
+        payload.extend_from_slice(&hex_hash(HELLO_HASH));
         payload.extend_from_slice(&0u64.to_le_bytes());
         payload.extend_from_slice(&5u32.to_le_bytes());
         payload.extend_from_slice(&compressed);
@@ -2583,10 +2914,7 @@ mod tests {
             .await
             .expect("known");
         assert_eq!(known.len(), 1);
-        assert_eq!(
-            known[0].file_hash_md4_hex,
-            "0123456789abcdef0123456789abcdef"
-        );
+        assert_eq!(known[0].file_hash_md4_hex, HELLO_HASH);
 
         handle.shutdown().await.expect("shutdown");
         join.await.expect("join").expect("svc");
@@ -2609,7 +2937,7 @@ mod tests {
             crate::download::store::KnownMetEntry {
                 file_name: "startup.bin".to_string(),
                 file_size: 5,
-                file_hash_md4_hex: "0123456789abcdef0123456789abcdef".to_string(),
+                file_hash_md4_hex: HELLO_HASH.to_string(),
                 completed_unix_secs: 1,
             },
         )
@@ -2625,7 +2953,7 @@ mod tests {
             part_number: 1,
             file_name: "startup.bin".to_string(),
             file_size: 5,
-            file_hash_md4_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            file_hash_md4_hex: HELLO_HASH.to_string(),
             state: PartState::Completing,
             downloaded_bytes: 5,
             missing_ranges: Vec::new(),

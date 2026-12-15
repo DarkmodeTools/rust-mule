@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use rust_mule::kad::md4;
+use rust_mule::download::hash::file_id;
 
 #[derive(Serialize)]
 struct DownloadFixture {
@@ -26,8 +26,8 @@ fn fixture_for_path(path: &Path) -> Result<DownloadFixture> {
         anyhow::bail!("not a regular file: {}", path.display());
     }
 
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let digest = md4::digest(&bytes);
+    let digest = file_id(fs::File::open(path)?)
+        .with_context(|| format!("failed to hash {}", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

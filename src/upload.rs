@@ -1,5 +1,7 @@
-use crate::share::{self, SharedLibrary, SharedLibraryFile};
+use crate::download::protocol;
+use crate::share::{self, SharedLibrary};
 use crate::transfer_rate::{RollingTransferRate, TransferRateSnapshot};
+use std::io;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -149,65 +151,29 @@ impl UploadService {
         file_hash: &[u8; 16],
         start: u64,
         end: u64,
-    ) -> UploadPayloadBuild {
-        let end_exclusive = end.saturating_add(1);
+    ) -> io::Result<UploadPayloadBuild> {
+        let (end_exclusive, _) = protocol::checked_block_range(start, end)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let hash_hex = crate::kad::KadId(*file_hash).to_hex_lower();
-        let shared_file = self
+        let file = self
             .shared_library
             .read()
             .await
             .get_by_hash_hex(&hash_hex)
-            .cloned();
-        let (block_data, source) = match shared_file {
-            Some(file) => match tokio::task::spawn_blocking({
-                let file_for_read = file.clone();
-                move || share::read_shared_block(&file_for_read, start, end)
-            })
-            .await
-            {
-                Ok(Ok(body)) => (body, UploadPayloadSource::SharedFile),
-                Ok(Err(err)) => {
-                    warn_zero_fill(
-                        "shared_upload_fallback_zero_fill",
-                        &hash_hex,
-                        &file,
-                        start,
-                        end,
-                        &err,
-                    );
-                    (
-                        zero_fill_block(start, end),
-                        UploadPayloadSource::ZeroFillFallback,
-                    )
-                }
-                Err(err) => {
-                    warn_zero_fill_join(
-                        "shared_upload_fallback_zero_fill_join",
-                        &hash_hex,
-                        &file,
-                        start,
-                        end,
-                        &err,
-                    );
-                    (
-                        zero_fill_block(start, end),
-                        UploadPayloadSource::ZeroFillFallback,
-                    )
-                }
-            },
-            None => (
-                zero_fill_block(start, end),
-                UploadPayloadSource::ZeroFillFallback,
-            ),
-        };
-        let payload = crate::download::protocol::encode_sendingpart_payload(
-            *file_hash,
-            start,
-            end_exclusive,
-            &block_data,
-        )
-        .expect("valid sendingpart payload");
-        UploadPayloadBuild { payload, source }
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file is not shared"))?;
+        let block =
+            tokio::task::spawn_blocking(move || share::read_shared_block(&file, start, end))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+        let payload =
+            protocol::encode_sendingpart_payload(*file_hash, start, end_exclusive, &block)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(UploadPayloadBuild {
+            payload,
+            source: UploadPayloadSource::SharedFile,
+        })
     }
 }
 
@@ -570,50 +536,6 @@ fn recover_lock<'a, T>(mutex: &'a Mutex<T>, label: &str) -> std::sync::MutexGuar
     }
 }
 
-fn zero_fill_block(start: u64, end: u64) -> Vec<u8> {
-    vec![0u8; end.saturating_sub(start).saturating_add(1) as usize]
-}
-
-fn warn_zero_fill(
-    throttle_key: &'static str,
-    hash_hex: &str,
-    file: &SharedLibraryFile,
-    start: u64,
-    end: u64,
-    err: &share::ShareError,
-) {
-    if crate::logging::warn_throttled(throttle_key, Duration::from_secs(30)) {
-        tracing::warn!(
-            hash = %hash_hex,
-            path = %file.canonical_path.display(),
-            start,
-            end,
-            error = %err,
-            "shared upload fallback used zero-filled payload after read failure"
-        );
-    }
-}
-
-fn warn_zero_fill_join(
-    throttle_key: &'static str,
-    hash_hex: &str,
-    file: &SharedLibraryFile,
-    start: u64,
-    end: u64,
-    err: &tokio::task::JoinError,
-) {
-    if crate::logging::warn_throttled(throttle_key, Duration::from_secs(30)) {
-        tracing::warn!(
-            hash = %hash_hex,
-            path = %file.canonical_path.display(),
-            start,
-            end,
-            error = %err,
-            "shared upload fallback used zero-filled payload after blocking read join failure"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,7 +771,8 @@ mod tests {
 
         let build = service
             .build_sending_part_payload(&file.file_id.0, 2, 5)
-            .await;
+            .await
+            .expect("read shared bytes");
         assert_eq!(build.source, UploadPayloadSource::SharedFile);
         let decoded =
             crate::download::protocol::decode_sendingpart_payload(&build.payload).expect("decode");
@@ -857,21 +780,34 @@ mod tests {
         assert_eq!(decoded.start, 2);
         assert_eq!(decoded.end_exclusive, 6);
         assert_eq!(decoded.data, b"cdef");
+        tokio::fs::remove_file(shared_dir.join("shared.bin"))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .build_sending_part_payload(&file.file_id.0, 2, 5)
+                .await
+                .is_err()
+        );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
-    async fn upload_service_zero_fills_for_missing_hash() {
-        let service = UploadService::new(Arc::new(RwLock::new(SharedLibrary::default())));
-        let build = service.build_sending_part_payload(&[0xAA; 16], 0, 3).await;
-        assert_eq!(build.source, UploadPayloadSource::ZeroFillFallback);
-        let decoded =
-            crate::download::protocol::decode_sendingpart_payload(&build.payload).expect("decode");
-        assert_eq!(decoded.file_hash, [0xAA; 16]);
-        assert_eq!(decoded.start, 0);
-        assert_eq!(decoded.end_exclusive, 4);
-        assert_eq!(decoded.data, vec![0u8; 4]);
+    async fn upload_service_rejects_invalid_ranges_before_library_access() {
+        let service = UploadService::new(Default::default());
+        for end in [protocol::MAX_BLOCK_LEN, u64::MAX] {
+            let err = service
+                .build_sending_part_payload(&[0xAA; 16], 0, end)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let err = service
+            .build_sending_part_payload(&[0xAA; 16], 0, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
