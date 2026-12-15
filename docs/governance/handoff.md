@@ -5,6 +5,10 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-15 — Pinned the UI smoke job to Ubuntu 24.04 on `feature/transfer-integrity-sam`.
+  - Both the base and transfer commits failed during Chromium installation on Ubuntu 26.04 with Playwright 1.58.2. Keep all smoke checks enabled. Revisit the runner pin when upgrading Playwright.
+  - Rust quality passed in CI. The local fixture generator matched independent OpenSSL calculations for ten file lengths. Check the next branch run for UI and release builds.
+
 - 2026-12-15 — Transfer integrity and SAM stream acceptance on `feature/transfer-integrity-sam`.
   - Reject oversized upload ranges before file access. Close the stream when content is unavailable. Real zero-filled files still transfer.
   - Check the peer, exact range and active lease before writing. Keep the lease on write failure and count in-flight bytes separately.
