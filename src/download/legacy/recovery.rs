@@ -69,7 +69,7 @@ impl RecoveredPart {
     }
 }
 
-fn open_regular(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -86,14 +86,14 @@ fn open_regular(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-enum Candidate {
+pub(super) enum Candidate {
     Missing,
     Invalid(String),
     Foreign,
     Valid(Record),
 }
 
-fn candidate(path: &Path) -> io::Result<Candidate> {
+pub(super) fn candidate(path: &Path) -> io::Result<Candidate> {
     let Some(file) = open_regular(path)? else {
         return Ok(Candidate::Missing);
     };
@@ -117,7 +117,7 @@ fn candidate(path: &Path) -> io::Result<Candidate> {
     })
 }
 
-fn select(
+pub(super) fn select(
     primary: Candidate,
     backup: Candidate,
 ) -> io::Result<(Record, LoadedMetSource, OtherCopy)> {
@@ -154,23 +154,40 @@ fn select(
     }
 }
 
-/// Inspect a numbered path ending in .part.met or .part.met.bak, always trying
-/// the primary first. This performs blocking disk I/O and hashing. Call from a
-/// blocking worker in async programs. Keep both clients stopped during inspection.
-pub fn recover_part(path: &Path) -> io::Result<RecoveredPart> {
-    let slot = path
-        .file_name()
+pub(super) fn slot_name(path: &Path) -> io::Result<&str> {
+    path.file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| {
             n.strip_suffix(".part.met")
                 .or_else(|| n.strip_suffix(".part.met.bak"))
         })
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| invalid("expected a numbered .part.met or .part.met.bak path"))?;
+        .ok_or_else(|| invalid("expected a numbered .part.met or .part.met.bak path"))
+}
+
+/// Inspect a numbered path ending in .part.met or .part.met.bak, always trying
+/// the primary first. This performs blocking disk I/O and hashing. Call from a
+/// blocking worker in async programs. Keep both clients stopped during inspection.
+pub fn recover_part(path: &Path) -> io::Result<RecoveredPart> {
+    let slot = slot_name(path)?;
     let primary = candidate(&path.with_file_name(format!("{slot}.part.met")))?;
     let backup = candidate(&path.with_file_name(format!("{slot}.part.met.bak")))?;
-    let (mut record, source, other_copy) = select(primary, backup)?;
-    let mut payload = open_regular(&path.with_file_name(format!("{slot}.part")))?;
+    let (record, source, other_copy) = select(primary, backup)?;
+    reconcile(
+        &path.with_file_name(format!("{slot}.part")),
+        record,
+        source,
+        other_copy,
+    )
+}
+
+pub(super) fn reconcile(
+    path: &Path,
+    mut record: Record,
+    source: LoadedMetSource,
+    other_copy: OtherCopy,
+) -> io::Result<RecoveredPart> {
+    let mut payload = open_regular(path)?;
     let before = payload.as_ref().map(File::metadata).transpose()?;
     let payload_len = before.as_ref().map(fs::Metadata::len);
     let mut gaps = record.missing_ranges().to_vec();

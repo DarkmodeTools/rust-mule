@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — Writable legacy recovery on disposable copies in `feature/imule-legacy-storage`.
+  - Use `imule_part_recover stage` with a new directory outside the source tree. Rehash independent payload copies, preserve seed bytes and publish the workspace marker last. Use `repair` only on marked copies.
+  - Hold the application lock across the session. Sync temporary siblings and rename each one atomically. Rotate validated metadata before primary replacement. Protect the only good backup or hashset and leave the native queue separate.
+  - Local formatting, Clippy with warnings denied, 294 tests and offline KAD smoke passed. Fault injection covered partial writes and interruption after rotation. A separate process verified contention, lock release on exit, backup recovery and unchanged source checksums and timestamps.
+  - Next, connect explicit storage selection to download progress and recheck final IDs before publication. Advisory locking does not exclude iMule. Live client handoff remains unverified.
+
 - 2026-12-16 — Read-only legacy recovery on `feature/imule-legacy-storage`.
   - Added `download::legacy::recover_part` and `imule_part_inspect`. Prefer the validated primary, fall back to the backup and borrow a verified hashset only for the same file ID and size.
   - Merge short tails into the gap map, report excess bytes without truncating and reopen damaged completed parts in memory. Without a hashset, report unchecked parts or verify a gapless file against its eD2k ID.

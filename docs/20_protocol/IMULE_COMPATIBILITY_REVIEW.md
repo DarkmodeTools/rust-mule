@@ -27,7 +27,8 @@ The numbers refer to the findings below. The first group concerns the KAD change
 - [x] Round-trip normal binary part and known records in memory. Preserve supported tags when editing gaps (9).
 - [x] Recover a primary or backup on copies, reconcile the payload length and preserve original metadata, payloads and seeds (9).
 - [x] Validate supplied hashsets and reopen damaged completed parts during [read-only inspection](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#inspect-a-stopped-download) (10).
-- [ ] Stage import and export on copies, retain source seeds and preserve unsupported data. Verify the final eD2k ID before publishing any resumed legacy download (9–10).
+- [x] [Stage writable recovery on disposable copies](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#stage-and-repair-disposable-copies) with exclusive writer ownership, atomic metadata replacement, backup rotation and opaque seed preservation (9).
+- [ ] Connect legacy storage to the download engine. Verify the final eD2k ID before publishing resumed downloads and test cross-client handoff (9–10).
 - [ ] Read versioned nodes files and bootstrap variants from both clients. Retain v2 round-trip coverage (11).
 
 ### Complete peer transfers and mixed-client testing

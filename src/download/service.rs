@@ -532,6 +532,14 @@ pub async fn start_service(
     watch::Receiver<DownloadServiceStatus>,
     tokio::task::JoinHandle<Result<()>>,
 )> {
+    for dir in std::iter::once(cfg.download_dir.as_path()).chain(cfg.known_met_path.parent()) {
+        super::legacy::check_native_directory(dir).map_err(|source| {
+            DownloadStoreError::ReadDir {
+                path: dir.to_owned(),
+                source,
+            }
+        })?;
+    }
     ensure_dirs(&cfg).await?;
     let known_met_path = super::store::native_known_path(&cfg.known_met_path).await?;
     let recovered = scan_recoverable_downloads(&cfg.download_dir).await?;

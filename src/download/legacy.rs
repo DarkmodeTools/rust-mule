@@ -3,7 +3,10 @@
 //! Preserve original tag order, widths, duplicates and unrecognized IDs.
 
 mod recovery;
+mod workspace;
 pub use recovery::{OtherCopy, RecoveredPart, Verification, recover_part};
+pub use workspace::LegacyWorkspace;
+pub(crate) use workspace::check_native_directory;
 
 use super::{ByteRange, hash::PART_SIZE};
 use crate::kad::md4;

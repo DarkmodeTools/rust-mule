@@ -10,7 +10,7 @@ Rust-Mule should let a user stop either client, move a download to the other cli
 | Mode | Authoritative metadata | Implementation status |
 | --- | --- | --- |
 | Native (default) | Rust-Mule records in a dedicated directory | JSON today. SQLite is the proposed replacement. |
-| iMule compatibility | Binary iMule metadata next to the original payloads | Read-only recovery and in-memory encoding are available. The download service cannot select this mode yet. |
+| iMule compatibility | Binary iMule metadata next to the original payloads | Read-only inspection and writable recovery on disposable copies are available. The download service cannot select this mode yet. |
 
 Both modes use the same byte offsets in the raw `.part` payload. A fully allocated file can still be missing every byte. The download engine must use gaps and verification results to decide what is available. A second writable metadata copy could silently lose progress after an interruption.
 
@@ -18,7 +18,7 @@ Both modes use the same byte offsets in the raw `.part` payload. A fully allocat
 
 The native service still reads existing JSON. Before recovery, replacement or removal it checks part metadata, backups and temporary files. Foreign metadata keeps that slot out of the native queue. A legacy `known.met` stays in place. In that case the native service uses `known.met.json` for its own records. Startup alone creates no index. Native JSON corruption recovery remains separate.
 
-The binary codecs in `download::legacy` operate on byte slices. The separate recovery API reads a numbered metadata pair and its payload. Neither writes files or contacts the network.
+The binary codecs in `download::legacy` operate on byte slices. The read-only recovery API checks a numbered metadata pair and its payload. Only the separate `LegacyWorkspace` writer persists repairs to a staged copy. Neither tool contacts the network.
 
 - `decode_part` and `encode_part` support normal 0xE0 and large 0xE2 records. The large-file threshold is strictly above 4,290,048,000 bytes.
 - `KnownMet::decode` and `KnownMet::encode` handle 0x0E and 0x0F lists. Duplicate records retain their order.
@@ -43,10 +43,34 @@ Pass one or more numbered `.part.met` or `.part.met.bak` paths. Each output line
 
 The returned record contains the reconciled gaps in memory. If those gaps exceed the tag limit, inspection fails without dropping any gap from the original. The inspector never rewrites metadata, truncates payloads, changes seeds or imports a download into the native queue. Keep both clients stopped during inspection. This API uses blocking I/O and hashing, so asynchronous callers should run it on a blocking worker.
 
+## Stage and repair disposable copies
+
+Stop both clients first. Choose a **new directory outside every input directory**, under a private parent that already exists. Use a local filesystem with working file locks and atomic rename. Allow space for the copied bytes and temporary files. Sparse payloads can occupy more space after copying.
+
+```sh
+cargo run --locked --bin imule_part_recover -- stage /work/trial /source/001.part.met /source/002.part.met.bak
+cargo run --locked --bin imule_part_inspect -- /work/trial/001.part.met
+cargo run --locked --bin imule_part_recover -- repair /work/trial
+```
+
+- `stage` accepts one or more numbered primary or backup paths with distinct slots. It always evaluates the primary first. The tool creates independent copies of payloads and optional `.part.met.seeds` files. It copies only the declared payload length when there is excess data, leaves short payloads short and creates an empty payload if missing. It verifies the copied bytes, updates the modification time field and initializes both metadata files from the corrected record.
+- Source files stay in place. The tool never uses tag values as paths. It rejects unsafe filename tags, unsupported layouts and symlinks at input file paths. Transient saves, unrelated sidecars and known-file databases stay in the source directory. Seeds are copied as opaque bytes. Use trusted paths and keep the workspace private.
+- A successful stage prints the slot list. The final rename publishes `.rust-mule-recovery.json` with each slot's eD2k ID and size. An interrupted stage can leave an incomplete directory. Keep it separate and retry with a fresh destination. Never create or edit a marker manually.
+- `repair` accepts only a staged directory. It rechecks all listed slots, reports each result as JSON Lines and stops on the first failure. Each slot commits independently. A failed later slot does not undo earlier commits. Recheck the directory with the inspector before retrying. A successful command can still report missing data. Repair never fills existing gaps from file length alone.
+- Rust callers use `LegacyWorkspace::stage`, `LegacyWorkspace::open` and `repair`. Hold the workspace for the entire write session. These operations perform blocking disk I/O and hashing. They do not enroll a download in the native service or publish completed files.
+
+### Ownership and interrupted saves
+
+The writer holds an exclusive OS lock on `rust-mule.lock` until the workspace drops or its process exits. The native app shares the lock and refuses marked recovery directories. Keep the lock file in place. The lock is advisory and cannot keep a separate iMule process or other tools from modifying the directory. Do not change files or paths while a writer is active.
+
+Each new metadata image must encode and decode successfully. The writer creates a unique temporary sibling, writes and syncs it, then renames it over the destination. Unix builds also sync the parent directory after rename. Windows builds sync the file and use rename without a separate directory flush. Leftover temporary files are never selected as input.
+
+For a changed primary, the previous validated primary is saved to `.bak` before the new primary is installed. The primary remains readable throughout. Recovery from a damaged or missing primary preserves the good backup. The same protection applies when the backup holds the only validated hashset. An unchanged primary keeps a valid backup and regenerates a missing or corrupt one. The two renames are separate commit points. If interrupted between them, reopen and run repair again.
+
 ## Before enabling compatibility mode
 
-1. Stage recovery in a separate directory, retain the last good backup and verify the final eD2k ID again before publication.
-2. Add explicit mode selection, exclusive directory ownership and recoverable writes. Keep native and compatibility data in separate directories. Require an explicit transfer between them.
-3. Test interrupted saves, corrupt parts, split and hybrid metadata, seed files and AICH recovery. Demonstrate handoff in both directions with iMule 2.3.1.5 and 2.3.3.4 and compare final hashes and bytes.
+1. Connect explicitly selected, exclusively owned storage to the download engine. Keep native and legacy directories separate.
+2. Persist verified progress and check the final eD2k ID again before publication.
+3. Test handoff and recovery in both directions with iMule 2.3.1.5 and 2.3.3.4. Split and hybrid records, seed interpretation and AICH recovery remain open.
 
 See the [compatibility review](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md) for reference layouts and outstanding tests.
