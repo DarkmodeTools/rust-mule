@@ -4,6 +4,7 @@
 
 mod recovery;
 mod workspace;
+pub(super) use recovery::slot_name;
 pub use recovery::{OtherCopy, RecoveredPart, Verification, recover_part};
 pub use workspace::LegacyWorkspace;
 pub(crate) use workspace::check_native_directory;
@@ -19,6 +20,8 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 100_000;
 const NAME: u8 = 35;
 const SIZE: u8 = 36;
+const TRANSFERRED: u8 = 42;
+const STATUS: u8 = 52;
 const START: u8 = 43;
 const END: u8 = 44;
 
@@ -111,6 +114,48 @@ impl Record {
         }
         self.tags = tags;
         self.gaps = gaps.to_vec();
+        Ok(())
+    }
+
+    pub(in crate::download) fn paused(&self) -> Result<bool> {
+        let mut reader = Reader(&self.tags[1..]);
+        let mut paused = false;
+        while !reader.0.is_empty() {
+            if let (STATUS, value) = reader.tag()? {
+                let Value::Int(n) = value else {
+                    return Err(invalid("invalid status tag"));
+                };
+                paused |= n != 0;
+            }
+        }
+        Ok(paused)
+    }
+
+    fn set_counter(&mut self, key: u8, value: u64) -> Result<()> {
+        let mut tags = vec![self.tags[0]];
+        let mut reader = Reader(&self.tags[1..]);
+        let mut found = false;
+        while !reader.0.is_empty() {
+            let before = reader.0;
+            let (id, old) = reader.tag()?;
+            if id == key {
+                let Value::Int(_) = old else {
+                    return Err(invalid("invalid numeric tag"));
+                };
+                found = true;
+                put_int(&mut tags, key, value);
+            } else {
+                tags.extend_from_slice(&before[..before.len() - reader.0.len()]);
+            }
+        }
+        if !found {
+            if tags[0] >= 254 {
+                return Err(invalid("too many iMule tags"));
+            }
+            tags[0] += 1;
+            put_int(&mut tags, key, value);
+        }
+        self.tags = tags;
         Ok(())
     }
 

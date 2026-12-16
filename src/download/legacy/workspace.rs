@@ -1,6 +1,7 @@
 //! Writable recovery is restricted to disposable directories created here.
 //! Callers must stop other clients and use a private, trusted parent directory.
 mod atomic;
+mod transfer;
 
 use super::recovery::{Candidate, candidate, open_regular, reconcile, select, slot_name};
 use super::{OtherCopy, Record, RecoveredPart, decode_part, encode_part, invalid};
@@ -27,7 +28,7 @@ pub(crate) fn check_native_directory(dir: &Path) -> io::Result<()> {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     hash: [u8; 16],
@@ -43,7 +44,7 @@ impl From<&Record> for Identity {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u8,
@@ -77,6 +78,7 @@ impl Manifest {
 
 /// Holds the same advisory lock as rust-mule for its entire lifetime.
 /// All operations are blocking. Each metadata replacement is atomic per file.
+#[derive(Debug)]
 pub struct LegacyWorkspace {
     root: PathBuf,
     manifest: Manifest,
@@ -208,6 +210,31 @@ impl LegacyWorkspace {
         slot: &str,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<RecoveredPart> {
+        self.edit(
+            slot,
+            |payload, result| {
+                let expected_size = result.record.file_size();
+                let len = open_regular(payload)?
+                    .map(|f| f.metadata())
+                    .transpose()?
+                    .map(|m| m.len());
+                if len.is_none_or(|n| n > expected_size) {
+                    copy_prefix(payload, payload, expected_size, false)?;
+                }
+                reconcile(payload, result.record, result.source, result.other_copy)
+            },
+            before_commit,
+        )
+    }
+
+    // The download actor serializes edits and holds the workspace lock
+    // across blocking tasks, including during shutdown.
+    fn edit(
+        &self,
+        slot: &str,
+        apply: impl FnOnce(&Path, RecoveredPart) -> io::Result<RecoveredPart>,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<RecoveredPart> {
         let expected = self
             .manifest
             .slots
@@ -237,14 +264,16 @@ impl LegacyWorkspace {
         let (record, source, other) = select(primary, backup)?;
         check_names(&record)?;
         let payload = self.root.join(format!("{slot}.part"));
-        let len = open_regular(&payload)?
-            .map(|f| f.metadata())
-            .transpose()?
-            .map(|m| m.len());
-        if len.is_none_or(|n| n > expected.size) {
-            copy_prefix(&payload, &payload, expected.size, false)?;
-        }
-        let mut result = reconcile(&payload, record, source, other)?;
+        let mut result = apply(
+            &payload,
+            RecoveredPart {
+                source,
+                other_copy: other,
+                record,
+                payload_len: None,
+                verification: Default::default(),
+            },
+        )?;
         stamp(&payload, &mut result.record)?;
         let bytes = validated_bytes(&result.record)?;
         if previous.as_ref() == Some(&bytes) {

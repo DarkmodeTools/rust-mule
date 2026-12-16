@@ -10,7 +10,7 @@ Rust-Mule should let a user stop either client, move a download to the other cli
 | Mode | Authoritative metadata | Implementation status |
 | --- | --- | --- |
 | Native (default) | Rust-Mule records in a dedicated directory | JSON today. SQLite is the proposed replacement. |
-| iMule compatibility | Binary iMule metadata next to the original payloads | Read-only inspection and writable recovery on disposable copies are available. The download service cannot select this mode yet. |
+| iMule compatibility | Binary iMule metadata beside staged payloads | Opt-in download service for disposable copies. Live handoff remains unverified. |
 
 Both modes use the same byte offsets in the raw `.part` payload. A fully allocated file can still be missing every byte. The download engine must use gaps and verification results to decide what is available. A second writable metadata copy could silently lose progress after an interruption.
 
@@ -67,10 +67,31 @@ Each new metadata image must encode and decode successfully. The writer creates 
 
 For a changed primary, the previous validated primary is saved to `.bak` before the new primary is installed. The primary remains readable throughout. Recovery from a damaged or missing primary preserves the good backup. The same protection applies when the backup holds the only validated hashset. An unchanged primary keeps a valid backup and regenerates a missing or corrupt one. The two renames are separate commit points. If interrupted between them, reopen and run repair again.
 
-## Before enabling compatibility mode
+## Resume staged downloads
 
-1. Connect explicitly selected, exclusively owned storage to the download engine. Keep native and legacy directories separate.
-2. Persist verified progress and check the final eD2k ID again before publication.
-3. Test handoff and recovery in both directions with iMule 2.3.1.5 and 2.3.3.4. Split and hybrid records, seed interpretation and AICH recovery remain open.
+The default is `download_storage = "native"`. To test the iMule mode, stop both clients. Use a private data directory and stage a **new** `imule` subdirectory. Keep the original files elsewhere. For example, with an existing `/work/trial` data directory, run the following command.
+
+```sh
+cargo run --locked --bin imule_part_recover -- stage /work/trial/imule /source/001.part.met
+```
+
+Set these keys in the existing section of the application configuration and restart Rust-Mule.
+
+```toml
+[general]
+data_dir = "/work/trial"
+download_storage = "imule"
+```
+
+The service holds the workspace lock until shutdown, even with an empty queue. It rechecks each manifest slot and rejects ambiguous numeric slot names such as `1` and `001` together. Slot numbers must be 1 through 65535. A missing, busy or invalid workspace fails startup. There is no automatic fallback. The service leaves the native queue and its known-file index alone. Switch back to `native` with the application stopped.
+
+- Only previously staged slots can run. Pause and resume persist the status tag. Create, cancel and delete are unavailable in this mode. Keep both clients from writing the same files at once.
+- A reservation remains a gap on disk. Only a matching live peer lease with actual payload bytes can advance the download. The writer syncs the payload, checks newly completed parts when hashes are available, updates the gaps and transferred byte count, then rotates the metadata. A failed check reopens damaged ranges. After a crash, a block without committed metadata can be requested again.
+- Completion checks the length and eD2k ID of the staged file and an independent copy before publishing it under `data_dir/incoming`. A conflicting file gets to keep its name. Publication requires hard link support in the incoming directory. The temporary copy disappears after publication. Keep enough free space for the staged payload and the output. On non-Unix systems allow space for an additional temporary payload copy during startup.
+- The service retains the staged files and records completed IDs and sizes in the workspace's binary `known.met`. If interrupted after publishing, it can verify the existing output and finish recording it on restart. A verified slot already recorded there stays out of the queue even if its output was subsequently moved. An invalid index stops startup. Keep the workspace index separate from any original known-file database.
+
+## Remaining interoperability checks
+
+Test handoff and recovery in both directions with iMule 2.3.1.5 and 2.3.3.4. The storage tests use synthetic peer packets. The peer greeting, fragmented responses, split and hybrid records, seed interpretation and AICH recovery still need work.
 
 See the [compatibility review](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md) for reference layouts and outstanding tests.

@@ -55,6 +55,29 @@ pub struct KnownMetEntry {
     pub completed_unix_secs: u64,
 }
 
+pub(super) fn subtract_range(ranges: &[ByteRange], start: u64, end: u64) -> Vec<ByteRange> {
+    let mut out = Vec::new();
+    for r in ranges.iter().copied() {
+        if end < r.start || start > r.end {
+            out.push(r);
+            continue;
+        }
+        if start > r.start {
+            out.push(ByteRange {
+                start: r.start,
+                end: start - 1,
+            });
+        }
+        if end < r.end {
+            out.push(ByteRange {
+                start: end + 1,
+                end: r.end,
+            });
+        }
+    }
+    out
+}
+
 pub(super) fn merge_ranges(ranges: &mut Vec<ByteRange>) {
     if ranges.is_empty() {
         return;

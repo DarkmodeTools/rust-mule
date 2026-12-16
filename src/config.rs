@@ -374,9 +374,18 @@ pub struct KadConfig {
     pub service_source_store_max_total_sources: usize,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStorage {
+    #[default]
+    Native,
+    Imule,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    pub download_storage: DownloadStorage,
     pub log_level: String,
     pub data_dir: String,
     pub log_to_file: bool,
@@ -515,6 +524,7 @@ impl Default for KadConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            download_storage: DownloadStorage::Native,
             log_level: default_log_level(),
             data_dir: default_data_dir(),
             log_to_file: default_log_to_file(),
@@ -689,6 +699,15 @@ fn is_matching_rotated_log_file(name: &str, prefix: &str, suffix: &str) -> bool 
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn staged_storage_requires_explicit_selection() {
+        let default: GeneralConfig = toml::from_str("").unwrap();
+        assert_eq!(default.download_storage, DownloadStorage::Native);
+        let legacy: GeneralConfig = toml::from_str("download_storage = 'imule'").unwrap();
+        assert_eq!(legacy.download_storage, DownloadStorage::Imule);
+        assert!(toml::from_str::<GeneralConfig>("download_storage = 'auto'").is_err());
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
