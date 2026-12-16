@@ -301,3 +301,80 @@ fn interrupted_hashset_recovery_keeps_the_only_hashset_on_disk() {
         record.part_hashes
     );
 }
+
+#[test]
+fn final_verification_rejects_a_changed_source_or_existing_destination() {
+    let f = Fixture::new();
+    let ws = f.stage().unwrap();
+    let target = f.root.join("output.bin");
+    fs::write(f.payload(), b"abcdefgx").unwrap();
+    assert!(ws.publish_download("001", &target, false).is_err());
+    assert!(!target.exists());
+    fs::write(f.payload(), b"abcdefgh").unwrap();
+    fs::write(&target, b"existing").unwrap();
+    assert!(ws.publish_download("001", &target, true).is_err());
+    assert!(ws.publish_download("001", &target, false).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    assert!(!f.dest.join("known.met").exists());
+}
+
+#[test]
+fn closing_a_bad_multipart_range_preserves_other_gaps_and_known_hashes() {
+    use crate::download::hash::PART_SIZE;
+    let f = Fixture::new();
+    let part = PART_SIZE as u64;
+    let hashes = vec![md4::digest(&vec![0; PART_SIZE]), md4::digest(b"x")];
+    let gaps = [ByteRange {
+        start: part - 1,
+        end: part,
+    }];
+    let mut record = Record::new(
+        1,
+        md4::digest(hashes.as_flattened()),
+        "multi.bin",
+        part + 1,
+        &gaps,
+    )
+    .unwrap();
+    record.part_hashes = hashes.clone();
+    fs::write(f.src("met"), encode_part(&record).unwrap()).unwrap();
+    fs::File::create(f.source.join("001.part"))
+        .unwrap()
+        .set_len(part - 1)
+        .unwrap();
+    let ws = f.stage().unwrap();
+    let first = ByteRange {
+        start: part - 1,
+        end: part - 1,
+    };
+    let reopened = ws.receive("001", &gaps, first, b"!").unwrap();
+    assert_eq!(
+        reopened,
+        [ByteRange {
+            start: 0,
+            end: part
+        }]
+    );
+    let tail = ws
+        .receive(
+            "001",
+            &reopened,
+            ByteRange {
+                start: 0,
+                end: part - 1,
+            },
+            &vec![0; PART_SIZE],
+        )
+        .unwrap();
+    assert_eq!(
+        tail,
+        [ByteRange {
+            start: part,
+            end: part
+        }]
+    );
+    assert!(ws.receive("001", &tail, tail[0], b"x").unwrap().is_empty());
+    ws.publish_download("001", &f.root.join("multi.bin"), false)
+        .unwrap();
+    assert_eq!(ws.known().unwrap().records[0].part_hashes, hashes);
+}

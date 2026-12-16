@@ -154,7 +154,7 @@ pub(super) fn select(
     }
 }
 
-pub(super) fn slot_name(path: &Path) -> io::Result<&str> {
+pub(in crate::download) fn slot_name(path: &Path) -> io::Result<&str> {
     path.file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| {
@@ -201,7 +201,7 @@ pub(super) fn reconcile(
     }
     let mut verification = Verification::default();
     if let (Some(file), Some(before)) = (&mut payload, before) {
-        verify(file, &record, &mut gaps, &mut verification)?;
+        verify(file, &record, &mut gaps, &mut verification, None)?;
         let after = file.metadata()?;
         if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
             return Err(invalid("payload changed during verification"));
@@ -217,11 +217,12 @@ pub(super) fn reconcile(
     })
 }
 
-fn verify(
+pub(super) fn verify(
     file: &mut (impl Read + Seek),
     record: &Record,
     gaps: &mut Vec<ByteRange>,
     report: &mut Verification,
+    touched: Option<ByteRange>,
 ) -> io::Result<()> {
     let size = record.file_size();
     // With no part hashes, a gapless payload can still be verified as a whole.
@@ -242,7 +243,9 @@ fn verify(
 
     let mut missing = gaps.iter().peekable();
     let mut bad = Vec::new();
-    for index in 0..size.div_ceil(PART) {
+    let first = touched.map_or(0, |r| r.start / PART);
+    let last = touched.map_or((size - 1) / PART, |r| r.end / PART);
+    for index in first..=last {
         let start = index * PART;
         let end = (start + PART).min(size) - 1;
         while missing.peek().is_some_and(|gap| gap.end < start) {

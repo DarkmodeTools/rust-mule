@@ -27,7 +27,10 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    fn prepare(target: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<Self> {
+    pub(super) fn prepare(
+        target: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let path = target.with_file_name(format!(".rust-mule-{:016x}.tmp", nonce()?));
         let mut options = File::options();
         options.write(true).create_new(true);
@@ -47,6 +50,21 @@ impl Pending {
 
     pub(super) fn bytes(target: &Path, bytes: &[u8]) -> io::Result<Self> {
         Self::prepare(target, |file| file.write_all(bytes))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    // A concurrent arrival at the final name must survive. The temporary
+    // link is removed by Drop even if syncing the directory fails.
+    pub(super) fn publish_new(self) -> io::Result<()> {
+        fs::hard_link(&self.path, &self.target)?;
+        sync_dir(
+            self.target
+                .parent()
+                .ok_or_else(|| invalid("missing output directory"))?,
+        )
     }
 
     pub(super) fn publish(mut self) -> io::Result<()> {

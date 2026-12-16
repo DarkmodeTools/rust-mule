@@ -48,6 +48,8 @@ service_runtime_secs = 0
 # service_store_keyword_evict_age_secs = 1209600
 
 [general]
+# "imule" resumes only copies staged by imule_part_recover under data_dir/imule.
+download_storage = "native"
 # Stdout log filter (`tracing` EnvFilter syntax).
 log_level = "info"
 # Runtime data directory (tokens, keys, logs, nodes.dat, etc.).

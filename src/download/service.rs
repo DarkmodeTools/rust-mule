@@ -1,9 +1,11 @@
+mod imule;
+use crate::config::DownloadStorage;
 use crate::download::errors::{DownloadError, DownloadStoreError};
 use crate::download::protocol;
 use crate::download::store::{
     ByteRange, KnownMetEntry, PartMet, PartState, RecoveredDownload, allocate_next_part_number,
     append_known_met_entry, load_known_met_entries, merge_ranges, met_path_for_part,
-    part_path_for_part, save_part_met, scan_recoverable_downloads,
+    part_path_for_part, save_part_met, scan_recoverable_downloads, subtract_range,
 };
 use crate::transfer_rate::{RollingTransferRate, TransferRateSnapshot};
 use std::path::{Path, PathBuf};
@@ -525,13 +527,38 @@ impl DownloadServiceHandle {
     }
 }
 
-pub async fn start_service(
-    cfg: DownloadServiceConfig,
-) -> Result<(
+type RunningService = (
     DownloadServiceHandle,
     watch::Receiver<DownloadServiceStatus>,
     tokio::task::JoinHandle<Result<()>>,
-)> {
+);
+
+pub async fn start_for_storage(data_dir: &Path, mode: DownloadStorage) -> Result<RunningService> {
+    let mut cfg = DownloadServiceConfig::from_data_dir(data_dir);
+    match mode {
+        DownloadStorage::Native => start_service(cfg).await,
+        DownloadStorage::Imule => {
+            cfg.download_dir = data_dir.join("imule");
+            cfg.known_met_path = cfg.download_dir.join("known.met");
+            let (workspace, recovered) = imule::open(cfg.download_dir.clone()).await?;
+            ensure_dirs(&cfg).await?;
+            let incoming = tokio::fs::symlink_metadata(&cfg.incoming_dir)
+                .await
+                .map_err(|source| DownloadStoreError::ReadDir {
+                    path: cfg.incoming_dir.clone(),
+                    source,
+                })?;
+            if !incoming.is_dir() {
+                return Err(DownloadError::InvalidInput(
+                    "iMule requires a regular incoming directory".into(),
+                ));
+            }
+            Ok(launch(cfg, recovered, Some(workspace)))
+        }
+    }
+}
+
+pub async fn start_service(mut cfg: DownloadServiceConfig) -> Result<RunningService> {
     for dir in std::iter::once(cfg.download_dir.as_path()).chain(cfg.known_met_path.parent()) {
         super::legacy::check_native_directory(dir).map_err(|source| {
             DownloadStoreError::ReadDir {
@@ -541,8 +568,16 @@ pub async fn start_service(
         })?;
     }
     ensure_dirs(&cfg).await?;
-    let known_met_path = super::store::native_known_path(&cfg.known_met_path).await?;
+    cfg.known_met_path = super::store::native_known_path(&cfg.known_met_path).await?;
     let recovered = scan_recoverable_downloads(&cfg.download_dir).await?;
+    Ok(launch(cfg, recovered, None))
+}
+
+fn launch(
+    cfg: DownloadServiceConfig,
+    recovered: Vec<RecoveredDownload>,
+    legacy: Option<imule::Workspace>,
+) -> RunningService {
     let recovered_count = recovered.len();
     let (tx, rx) = mpsc::channel(128);
     let started_at = Instant::now();
@@ -560,15 +595,9 @@ pub async fn start_service(
         started_at,
     });
     let join = tokio::spawn(run_service(
-        rx,
-        status_tx,
-        started_at,
-        recovered,
-        cfg.download_dir.clone(),
-        cfg.incoming_dir.clone(),
-        known_met_path,
+        rx, status_tx, started_at, recovered, cfg, legacy,
     ));
-    Ok((DownloadServiceHandle { tx }, status_rx, join))
+    (DownloadServiceHandle { tx }, status_rx, join)
 }
 
 async fn ensure_dirs(cfg: &DownloadServiceConfig) -> Result<()> {
@@ -592,10 +621,14 @@ async fn run_service(
     status_tx: watch::Sender<DownloadServiceStatus>,
     started_at: Instant,
     recovered: Vec<RecoveredDownload>,
-    download_dir: PathBuf,
-    incoming_dir: PathBuf,
-    known_met_path: PathBuf,
+    cfg: DownloadServiceConfig,
+    legacy: Option<imule::Workspace>,
 ) -> Result<()> {
+    let DownloadServiceConfig {
+        download_dir,
+        incoming_dir,
+        known_met_path,
+    } = cfg;
     let mut downloads = std::collections::BTreeMap::<u16, ManagedDownload>::new();
     for r in recovered {
         let mut met = r.met;
@@ -613,6 +646,7 @@ async fn run_service(
         downloads.insert(
             met.part_number,
             ManagedDownload {
+                legacy: legacy.clone(),
                 met_path: r.met_path,
                 part_path: r.part_path,
                 met,
@@ -623,7 +657,11 @@ async fn run_service(
         );
     }
     let recovered_on_start = downloads.len();
-    let mut known_keys = load_known_keys_resilient(&known_met_path).await?;
+    let mut known_keys = if legacy.is_some() {
+        Default::default()
+    } else {
+        load_known_keys_resilient(&known_met_path).await?
+    };
     let mut pipeline_stats = DownloadPipelineStats::default();
     let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
     timeout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -701,6 +739,12 @@ async fn run_service(
                         ));
                     }
                     DownloadCommand::CreateDownload { req, reply } => {
+                        if legacy.is_some() {
+                            let _ = reply.send(Err(DownloadError::InvalidInput(
+                                "staged iMule downloads support only pause and resume".into(),
+                            )));
+                            continue;
+                        }
                         let result = create_download(&mut downloads, &download_dir, req).await;
                         let _ = try_finalize_completed_downloads(
                             &mut downloads,
@@ -767,6 +811,12 @@ async fn run_service(
                         let _ = reply.send(result);
                     }
                     DownloadCommand::Cancel { part_number, reply } => {
+                        if legacy.is_some() {
+                            let _ = reply.send(Err(DownloadError::InvalidInput(
+                                "staged iMule downloads support only pause and resume".into(),
+                            )));
+                            continue;
+                        }
                         let result = set_state(
                             &mut downloads,
                             part_number,
@@ -791,6 +841,12 @@ async fn run_service(
                         let _ = reply.send(result);
                     }
                     DownloadCommand::Delete { part_number, reply } => {
+                        if legacy.is_some() {
+                            let _ = reply.send(Err(DownloadError::InvalidInput(
+                                "staged iMule downloads support only pause and resume".into(),
+                            )));
+                            continue;
+                        }
                         let result = delete_download(&mut downloads, part_number).await;
                         let _ = try_finalize_completed_downloads(
                             &mut downloads,
@@ -955,6 +1011,7 @@ async fn run_service(
 
 #[derive(Debug, Clone)]
 struct ManagedDownload {
+    legacy: Option<imule::Workspace>,
     met_path: PathBuf,
     part_path: PathBuf,
     met: PartMet,
@@ -1105,6 +1162,7 @@ async fn create_download(
     downloads.insert(
         part_number,
         ManagedDownload {
+            legacy: None,
             met_path,
             part_path,
             met: met.clone(),
@@ -1116,6 +1174,15 @@ async fn create_download(
     Ok(summary_from_download(
         downloads.get_mut(&part_number).expect("inserted"),
     ))
+}
+
+// Legacy leases and retry timers are transient. Only durable gap and
+// pause changes go through the workspace writer.
+async fn save_native(d: &ManagedDownload) -> Result<()> {
+    if d.legacy.is_none() {
+        save_part_met(&d.met_path, &d.met).await?;
+    }
+    Ok(())
 }
 
 async fn set_state(
@@ -1135,9 +1202,15 @@ async fn set_state(
             to: next,
         });
     }
+    if let Some(ws) = &d.legacy {
+        imule::edit(ws, &d.met_path, move |workspace, slot| {
+            workspace.set_paused(slot, next == PartState::Paused)
+        })
+        .await?;
+    }
     d.met.state = next;
     d.met.updated_unix_secs = now_secs();
-    save_part_met(&d.met_path, &d.met).await?;
+    save_native(d).await?;
     Ok(summary_from_download(d))
 }
 
@@ -1236,7 +1309,7 @@ async fn reserve_blocks(
         d.met.updated_unix_secs = now_secs();
         d.met.last_error = None;
         d.cooldown_until = None;
-        save_part_met(&d.met_path, &d.met).await?;
+        save_native(d).await?;
         pipeline_stats.reserve_granted_blocks_total = pipeline_stats
             .reserve_granted_blocks_total
             .saturating_add(out.len() as u64);
@@ -1273,11 +1346,38 @@ async fn mark_block_received(
         .ok_or_else(|| DownloadError::InvalidInput("block is not leased by this peer".into()))?;
 
     // Only this actor mutates leases. Keep the reservation on I/O failure.
-    if let Some(bytes) = data {
-        persist_part_block(&d.part_path, block.start, bytes).await?;
-    }
+    let saved = if let Some(ws) = &d.legacy {
+        Some(imule::receive(ws, d, block, data).await?)
+    } else {
+        if let Some(bytes) = data {
+            persist_part_block(&d.part_path, block.start, bytes).await?;
+        }
+        None
+    };
     d.leases.remove(lease);
     remove_inflight(&mut d.met.inflight_ranges, block.start, block.end);
+    if let Some(mut gaps) = saved {
+        // A newly closed part can fail verification. Keep all other leases.
+        if gaps
+            .iter()
+            .any(|r| r.start <= block.end && block.start <= r.end)
+        {
+            for range in &d.met.inflight_ranges {
+                gaps = subtract_range(&gaps, range.start, range.end);
+            }
+            d.met.missing_ranges = gaps;
+            d.met.downloaded_bytes = received_bytes(&d.met);
+            d.met.state = PartState::Queued;
+            d.met.retry_count = d.met.retry_count.saturating_add(1);
+            d.met.updated_unix_secs = now_secs();
+            d.met.last_error = Some("iMule part hash mismatch".into());
+            d.cooldown_until =
+                Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
+            return Err(DownloadError::InvalidInput(
+                "iMule part hash mismatch".into(),
+            ));
+        }
+    }
 
     d.met.downloaded_bytes = received_bytes(&d.met);
     d.transfer_rate
@@ -1289,7 +1389,7 @@ async fn mark_block_received(
     }
     d.met.updated_unix_secs = now_secs();
     d.met.last_error = None;
-    save_part_met(&d.met_path, &d.met).await?;
+    save_native(d).await?;
     Ok(summary_from_download(d))
 }
 
@@ -1324,7 +1424,7 @@ async fn mark_block_failed(
     d.met.downloaded_bytes = received_bytes(&d.met);
     d.met.updated_unix_secs = now_secs();
     d.cooldown_until = Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
-    save_part_met(&d.met_path, &d.met).await?;
+    save_native(d).await?;
     Ok(summary_from_download(d))
 }
 
@@ -1365,7 +1465,7 @@ async fn peer_disconnected(
             d.met.updated_unix_secs = now_secs();
             d.cooldown_until =
                 Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
-            save_part_met(&d.met_path, &d.met).await?;
+            save_native(d).await?;
         }
     }
     Ok(reclaimed)
@@ -1407,7 +1507,7 @@ async fn process_timeouts(
             d.met.updated_unix_secs = now_secs();
             d.cooldown_until =
                 Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
-            save_part_met(&d.met_path, &d.met).await?;
+            save_native(d).await?;
             changed_any = true;
         }
     }
@@ -1653,6 +1753,8 @@ async fn finalize_completed_downloads(
             Err(DownloadError::InvalidInput(
                 "completion size mismatch".into(),
             ))
+        } else if let Some(ws) = &d.legacy {
+            imule::publish(ws, d, incoming_dir).await
         } else {
             finalize_single_download(d, incoming_dir).await
         };
@@ -1661,21 +1763,30 @@ async fn finalize_completed_downloads(
             d.met.last_error = Some(err.to_string());
             d.met.state = PartState::Error;
             d.met.updated_unix_secs = now_secs();
-            save_part_met(&d.met_path, &d.met).await?;
+            save_native(d).await?;
             changed = true;
             continue;
         }
 
-        persist_known_entry(d, known_met_path, known_keys).await?;
+        if d.legacy.is_none() {
+            persist_known_entry(d, known_met_path, known_keys).await?;
+        }
         d.met.state = PartState::Completed;
         d.met.updated_unix_secs = now_secs();
-        save_part_met(&d.met_path, &d.met).await?;
+        save_native(d).await?;
         completed.push(*part_number);
         changed = true;
     }
 
     for part_number in completed {
-        let _ = delete_download_metadata_only(downloads, part_number).await?;
+        if downloads
+            .get(&part_number)
+            .is_some_and(|d| d.legacy.is_some())
+        {
+            downloads.remove(&part_number);
+        } else {
+            let _ = delete_download_metadata_only(downloads, part_number).await?;
+        }
     }
 
     Ok(changed)
@@ -1741,6 +1852,7 @@ async fn finalize_single_download(d: &ManagedDownload, incoming_dir: &Path) -> R
             expected,
         )
         .await?
+        .is_some()
         {
             return Ok(());
         }
@@ -1943,7 +2055,7 @@ async fn matching_incoming_file(
     part_number: u16,
     size: u64,
     expected: [u8; 16],
-) -> Result<bool> {
+) -> Result<Option<PathBuf>> {
     let fallback = format!("{file_name}.{part_number:03}.completed");
     let numbered = format!("{fallback}.");
     let read_error = |source| DownloadStoreError::ReadDir {
@@ -1962,10 +2074,10 @@ async fn matching_incoming_file(
                 .strip_prefix(&numbered)
                 .is_some_and(|suffix| suffix.parse::<u32>().is_ok());
         if candidate && file_matches(&entry.path(), size, expected).await? {
-            return Ok(true);
+            return Ok(Some(entry.path()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 async fn load_known_keys_resilient(
@@ -2060,29 +2172,6 @@ fn total_missing(ranges: &[ByteRange]) -> u64 {
         .sum()
 }
 
-fn subtract_range(ranges: &[ByteRange], start: u64, end: u64) -> Vec<ByteRange> {
-    let mut out = Vec::new();
-    for r in ranges.iter().copied() {
-        if end < r.start || start > r.end {
-            out.push(r);
-            continue;
-        }
-        if start > r.start {
-            out.push(ByteRange {
-                start: r.start,
-                end: start - 1,
-            });
-        }
-        if end < r.end {
-            out.push(ByteRange {
-                start: end + 1,
-                end: r.end,
-            });
-        }
-    }
-    out
-}
-
 fn remove_inflight(inflight: &mut Vec<ByteRange>, start: u64, end: u64) {
     if let Some(idx) = inflight
         .iter()
@@ -2123,6 +2212,7 @@ fn parse_hex_hash(s: &str) -> Result<[u8; 16]> {
 
 #[cfg(test)]
 mod tests {
+    mod staged;
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2782,20 +2872,23 @@ mod tests {
         let expected = hex_hash(HELLO_HASH);
         std::fs::write(root.join("sample.bin"), b"other").unwrap();
         assert!(
-            !matching_incoming_file(&root, "sample.bin", 1, 5, expected)
+            matching_incoming_file(&root, "sample.bin", 1, 5, expected)
                 .await
                 .unwrap()
+                .is_none()
         );
         std::fs::write(root.join("sample.bin.001.completed.1"), b"hello").unwrap();
         assert!(
             matching_incoming_file(&root, "sample.bin", 1, 5, expected)
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(
-            !matching_incoming_file(&root, "sample.bin", 1, 4, expected)
+            matching_incoming_file(&root, "sample.bin", 1, 4, expected)
                 .await
                 .unwrap()
+                .is_none()
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3175,6 +3268,7 @@ mod tests {
         downloads.insert(
             1,
             ManagedDownload {
+                legacy: None,
                 met_path: met_path.clone(),
                 part_path: part_path.clone(),
                 met,

@@ -288,11 +288,9 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
         "shared library indexed"
     );
 
-    // Download subsystem (phase 0): create runtime directories and run a lightweight
-    // command-loop actor that we can extend with queue/transfer logic.
-    let download_cfg = crate::download::DownloadServiceConfig::from_data_dir(data_dir);
     let (download_handle, _download_status_rx, _download_task) =
-        crate::download::start_service(download_cfg).await?;
+        crate::download::service::start_for_storage(data_dir, config.general.download_storage)
+            .await?;
 
     // Command channel used by the (future) GUI/API to instruct the Kad service (search/publish/etc).
     let (kad_cmd_tx, kad_cmd_rx) = mpsc::channel(128);

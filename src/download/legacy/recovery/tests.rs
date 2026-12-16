@@ -267,6 +267,7 @@ fn short_read_is_an_io_error_not_evidence_of_corruption() {
         &zeros(3, &[]),
         &mut Vec::new(),
         &mut Verification::default(),
+        None,
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
