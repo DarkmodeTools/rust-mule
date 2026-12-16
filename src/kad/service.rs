@@ -181,6 +181,7 @@ struct TrackedOutRequest {
     request_id: u64,
     dest_b64: String,
     request_opcode: u8,
+    target: Option<KadId>,
     trace_tag: Option<String>,
     inserted: Instant,
 }
@@ -190,15 +191,6 @@ struct TrackedInCounter {
     first_added: Instant,
     count: u32,
     warned: bool,
-}
-
-#[derive(Debug, Clone)]
-struct UnmatchedResponseDiag {
-    from_dest_b64: String,
-    response_opcode: u8,
-    expected_request_opcodes: Vec<u8>,
-    peer_tracked_requests: usize,
-    total_tracked_requests: usize,
 }
 
 pub struct KadService {
@@ -216,10 +208,9 @@ pub struct KadService {
 
     keyword_jobs: HashMap<KadId, KeywordJob>,
 
-    pending_reqs: HashMap<String, Instant>,
+    pending_reqs: HashMap<(String, KadId), Instant>,
     tracked_out_requests: Vec<TrackedOutRequest>,
     next_tracked_out_request_id: u64,
-    last_unmatched_response: Option<UnmatchedResponseDiag>,
     tracked_in_requests: HashMap<String, HashMap<u8, TrackedInCounter>>,
     tracked_in_last_cleanup: Instant,
     shaper_window_started: Instant,
@@ -319,7 +310,6 @@ impl KadService {
             pending_reqs: HashMap::new(),
             tracked_out_requests: Vec::new(),
             next_tracked_out_request_id: 1,
-            last_unmatched_response: None,
             tracked_in_requests: HashMap::new(),
             tracked_in_last_cleanup: now,
             shaper_window_started: now,
@@ -775,6 +765,7 @@ async fn send_search_sources(
             &p,
             crypto,
             KADEMLIA2_SEARCH_SOURCE_REQ,
+            file,
             &payload,
             Some(trace_tag.as_str()),
         )
@@ -869,6 +860,7 @@ async fn send_publish_source(
             &p,
             crypto,
             KADEMLIA2_PUBLISH_SOURCE_REQ,
+            file,
             &payload,
             Some(trace_tag.as_str()),
         )
@@ -1069,7 +1061,7 @@ async fn progress_keyword_job(
             req_min,
             cfg.max_failures,
         );
-        candidates.retain(|p| !svc.pending_reqs.contains_key(&p.udp_dest_b64()));
+        candidates.retain(|p| !svc.pending_reqs.contains_key(&(p.udp_dest_b64(), keyword)));
         for p in candidates.into_iter().take(alpha) {
             let requested_contacts = cfg.req_contacts.clamp(1, 31);
             let _ = send_kad2_req(svc, sock, crypto, cfg, requested_contacts, keyword, &p).await;
@@ -1115,6 +1107,7 @@ async fn progress_keyword_job(
                 p,
                 crypto,
                 KADEMLIA2_SEARCH_KEY_REQ,
+                keyword,
                 &payload,
                 None,
             )
@@ -1173,6 +1166,7 @@ async fn progress_keyword_job(
                 p,
                 crypto,
                 KADEMLIA2_PUBLISH_KEY_REQ,
+                keyword,
                 &payload,
                 None,
             )
@@ -1450,7 +1444,7 @@ async fn maybe_send_hello_to_peer(
         }
         Ok(false) => {}
         Ok(true) => {
-            track_outgoing_request(svc, &dest, KADEMLIA2_HELLO_REQ, now, None);
+            track_outgoing_request(svc, &dest, KADEMLIA2_HELLO_REQ, None, now, None);
             svc.stats_window.sent_hellos += 1;
             svc.routing.mark_hello_sent_by_dest(&dest, now);
             tracing::debug!(
@@ -1551,38 +1545,6 @@ fn canonical_request_opcode(opcode: u8) -> Option<u8> {
     }
 }
 
-fn response_expected_request_opcodes(
-    response_opcode: u8,
-    payload_len: usize,
-) -> Option<&'static [u8]> {
-    const EXPECT_BOOTSTRAP: &[u8] = &[KADEMLIA2_BOOTSTRAP_REQ];
-    const EXPECT_HELLO_RES: &[u8] = &[KADEMLIA2_HELLO_REQ];
-    const EXPECT_HELLO_ACK: &[u8] = &[KADEMLIA2_HELLO_RES];
-    const EXPECT_RES: &[u8] = &[KADEMLIA2_REQ];
-    const EXPECT_SEARCH_RES: &[u8] = &[KADEMLIA2_SEARCH_KEY_REQ, KADEMLIA2_SEARCH_SOURCE_REQ];
-    const EXPECT_PONG: &[u8] = &[KADEMLIA2_PING];
-    const EXPECT_PUBLISH_KEY: &[u8] = &[KADEMLIA2_PUBLISH_KEY_REQ];
-    const EXPECT_PUBLISH_SRC_OR_KEY: &[u8] =
-        &[KADEMLIA2_PUBLISH_SOURCE_REQ, KADEMLIA2_PUBLISH_KEY_REQ];
-
-    match response_opcode {
-        KADEMLIA2_BOOTSTRAP_RES => Some(EXPECT_BOOTSTRAP),
-        KADEMLIA2_HELLO_RES => Some(EXPECT_HELLO_RES),
-        KADEMLIA2_HELLO_RES_ACK => Some(EXPECT_HELLO_ACK),
-        KADEMLIA_RES_DEPRECATED | KADEMLIA2_RES => Some(EXPECT_RES),
-        KADEMLIA2_SEARCH_RES => Some(EXPECT_SEARCH_RES),
-        KADEMLIA2_PONG => Some(EXPECT_PONG),
-        KADEMLIA2_PUBLISH_RES => {
-            if payload_len == 17 {
-                Some(EXPECT_PUBLISH_KEY)
-            } else {
-                Some(EXPECT_PUBLISH_SRC_OR_KEY)
-            }
-        }
-        _ => None,
-    }
-}
-
 fn kad_opcode_name(opcode: u8) -> &'static str {
     match opcode {
         KADEMLIA_HELLO_REQ_DEPRECATED => "KADEMLIA_HELLO_REQ",
@@ -1642,10 +1604,18 @@ fn kad_dispatch_target(opcode: u8) -> &'static str {
     }
 }
 
+fn is_search_request(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        KADEMLIA2_SEARCH_KEY_REQ | KADEMLIA2_SEARCH_SOURCE_REQ
+    )
+}
+
 fn track_outgoing_request(
     svc: &mut KadService,
     dest_b64: &str,
     opcode: u8,
+    target: Option<KadId>,
     now: Instant,
     trace_tag: Option<&str>,
 ) -> Option<u64> {
@@ -1657,6 +1627,7 @@ fn track_outgoing_request(
         request_id,
         dest_b64: dest_b64.to_string(),
         request_opcode,
+        target,
         trace_tag: trace_tag.map(std::string::ToString::to_string),
         inserted: now,
     });
@@ -1664,43 +1635,57 @@ fn track_outgoing_request(
 }
 
 fn cleanup_tracked_out_requests(svc: &mut KadService, now: Instant) {
+    // A timed-out lookup must lose its correlation entry and parallelism slot
+    // together, even if a late packet arrives before the maintenance tick.
+    let pending_before = svc.pending_reqs.len();
+    svc.pending_reqs.retain(|(dest, target), deadline| {
+        if *deadline > now {
+            return true;
+        }
+        if let Some(task) = &mut svc.active_lookup
+            && task.target == *target
+        {
+            task.inflight.remove(dest);
+        }
+        svc.routing.mark_failure_by_dest(dest);
+        svc.routing.mark_queried_by_dest(dest, now);
+        svc.stats_window.timeouts += 1;
+        false
+    });
+    let expired_nodes = svc.pending_reqs.len() < pending_before;
     let before = svc.tracked_out_requests.len();
-    svc.tracked_out_requests
-        .retain(|t| now.saturating_duration_since(t.inserted) <= TRACKED_OUT_REQUEST_TTL);
-    let removed = before.saturating_sub(svc.tracked_out_requests.len());
-    svc.stats_window.tracked_out_expired += removed as u64;
+    svc.tracked_out_requests.retain(|t| {
+        if t.request_opcode == KADEMLIA2_REQ {
+            !expired_nodes
+                || t.target.is_some_and(|target| {
+                    svc.pending_reqs.contains_key(&(t.dest_b64.clone(), target))
+                })
+        } else {
+            now.saturating_duration_since(t.inserted) <= TRACKED_OUT_REQUEST_TTL
+        }
+    });
+    svc.stats_window.tracked_out_expired += (before - svc.tracked_out_requests.len()) as u64;
 }
 
+// Call only after decoding the response. The target is the full echoed ID,
+// never a display string, diagnostic tag, or the peer's own node ID.
 fn consume_tracked_out_request(
     svc: &mut KadService,
     from_dest_b64: &str,
     response_opcode: u8,
-    response_payload_len: usize,
+    expected: &[u8],
+    target: Option<KadId>,
     now: Instant,
-) -> bool {
+) -> Option<u8> {
     cleanup_tracked_out_requests(svc, now);
-    let Some(expected) = response_expected_request_opcodes(response_opcode, response_payload_len)
-    else {
-        return true;
-    };
-
-    let Some(pos) = svc
-        .tracked_out_requests
-        .iter()
-        .position(|t| t.dest_b64 == from_dest_b64 && expected.contains(&t.request_opcode))
-    else {
+    let Some(pos) = svc.tracked_out_requests.iter().position(|t| {
+        t.dest_b64 == from_dest_b64 && t.target == target && expected.contains(&t.request_opcode)
+    }) else {
         let peer_tracked = svc
             .tracked_out_requests
             .iter()
             .filter(|t| t.dest_b64 == from_dest_b64)
             .count();
-        svc.last_unmatched_response = Some(UnmatchedResponseDiag {
-            from_dest_b64: from_dest_b64.to_string(),
-            response_opcode,
-            expected_request_opcodes: expected.to_vec(),
-            peer_tracked_requests: peer_tracked,
-            total_tracked_requests: svc.tracked_out_requests.len(),
-        });
         if response_opcode == KADEMLIA2_SEARCH_RES || response_opcode == KADEMLIA2_PUBLISH_RES {
             tracing::info!(
                 event = "source_probe_response_unmatched",
@@ -1713,11 +1698,15 @@ fn consume_tracked_out_request(
             );
         }
         svc.stats_window.tracked_out_unmatched += 1;
-        return false;
+        return None;
     };
     let tracked = svc.tracked_out_requests.remove(pos);
     svc.stats_window.tracked_out_matched += 1;
-    svc.last_unmatched_response = None;
+    if tracked.request_opcode == KADEMLIA2_REQ
+        && let Some(key) = target
+    {
+        svc.pending_reqs.remove(&(tracked.dest_b64.clone(), key));
+    }
     if response_opcode == KADEMLIA2_SEARCH_RES || response_opcode == KADEMLIA2_PUBLISH_RES {
         tracing::info!(
             event = "source_probe_response_matched",
@@ -1730,7 +1719,7 @@ fn consume_tracked_out_request(
             "matched inbound source response to tracked outbound request"
         );
     }
-    true
+    Some(tracked.request_opcode)
 }
 
 fn inbound_request_limit_per_minute(opcode: u8) -> Option<(u8, u32)> {
@@ -2117,10 +2106,22 @@ async fn send_kad2_packet(
     node: &ImuleNode,
     crypto: KadServiceCrypto,
     opcode: u8,
+    target: KadId,
     payload: &[u8],
     trace_tag: Option<&str>,
 ) -> Result<Option<u64>> {
     let dest = node.udp_dest_b64();
+    cleanup_tracked_out_requests(svc, Instant::now());
+    // SEARCH_RES can be empty, with no tags distinguishing a keyword from
+    // a source lookup. Never have two indistinguishable requests in flight.
+    if svc.tracked_out_requests.iter().any(|t| {
+        t.dest_b64 == dest
+            && t.target == Some(target)
+            && (t.request_opcode == opcode
+                || (is_search_request(t.request_opcode) && is_search_request(opcode)))
+    }) {
+        return Ok(None);
+    }
     let target_kad_id = KadId(node.client_id);
     let plain = KadPacket::encode(opcode, payload);
 
@@ -2151,6 +2152,7 @@ async fn send_kad2_packet(
         svc,
         &dest,
         opcode,
+        Some(target),
         Instant::now(),
         trace_tag,
     ))
@@ -2202,7 +2204,7 @@ async fn crawl_once(
         req_min,
         cfg.max_failures,
     );
-    candidates.retain(|p| !svc.pending_reqs.contains_key(&p.udp_dest_b64()));
+    candidates.retain(|p| !svc.pending_reqs.contains_key(&(p.udp_dest_b64(), target)));
     if candidates.is_empty() {
         return Ok(());
     }
@@ -2317,6 +2319,7 @@ async fn send_kad2_req(
         peer,
         crypto,
         KADEMLIA2_REQ,
+        target,
         &req_payload,
         None,
     )
@@ -2325,7 +2328,7 @@ async fn send_kad2_req(
     {
         svc.stats_window.sent_reqs += 1;
         svc.pending_reqs.insert(
-            dest.clone(),
+            (dest.clone(), target),
             Instant::now() + Duration::from_secs(cfg.req_timeout_secs.max(5)),
         );
         svc.routing.mark_queried_by_dest(&dest, Instant::now());
@@ -2380,7 +2383,7 @@ async fn send_hello_batch(
             }
             Ok(false) => {}
             Ok(true) => {
-                track_outgoing_request(svc, &dest, KADEMLIA2_HELLO_REQ, now, None);
+                track_outgoing_request(svc, &dest, KADEMLIA2_HELLO_REQ, None, now, None);
                 tracing::trace!(to = %dest, "sent KAD2 HELLO_REQ (service)");
                 svc.stats_window.sent_hellos += 1;
                 svc.routing.mark_hello_sent_by_dest(&dest, now);
@@ -2465,7 +2468,7 @@ async fn debug_probe_peer(
     )
     .await?
     {
-        track_outgoing_request(svc, dest_b64, KADEMLIA2_HELLO_REQ, now, None);
+        track_outgoing_request(svc, dest_b64, KADEMLIA2_HELLO_REQ, None, now, None);
         svc.stats_window.sent_hellos += 1;
         svc.routing.mark_hello_sent_by_dest(dest_b64, now);
     }
@@ -2519,6 +2522,7 @@ async fn debug_probe_peer(
         &peer,
         crypto,
         KADEMLIA2_SEARCH_KEY_REQ,
+        keyword,
         &search_payload,
         None,
     )
@@ -2546,6 +2550,7 @@ async fn debug_probe_peer(
         &peer,
         crypto,
         KADEMLIA2_PUBLISH_KEY_REQ,
+        keyword,
         &publish_payload,
         None,
     )
@@ -2581,6 +2586,7 @@ async fn debug_probe_peer(
             &peer,
             crypto,
             KADEMLIA2_SEARCH_SOURCE_REQ,
+            file,
             &search_source_payload,
             Some(trace_tag.as_str()),
         )
@@ -2621,6 +2627,7 @@ async fn debug_probe_peer(
             &peer,
             crypto,
             KADEMLIA2_PUBLISH_SOURCE_REQ,
+            file,
             &publish_source_payload,
             Some(trace_tag.as_str()),
         )
@@ -2728,7 +2735,7 @@ async fn send_bootstrap_batch(
             }
             Ok(false) => {}
             Ok(true) => {
-                track_outgoing_request(svc, &dest, KADEMLIA2_BOOTSTRAP_REQ, now, None);
+                track_outgoing_request(svc, &dest, KADEMLIA2_BOOTSTRAP_REQ, None, now, None);
                 svc.stats_window.sent_bootstrap_reqs += 1;
                 tracing::info!(
                     to = %crate::i2p::b64::short(&dest),
@@ -2774,21 +2781,6 @@ fn enforce_keyword_total_cap(svc: &mut KadService, cfg: &KadServiceConfig, _now:
 async fn maintenance(svc: &mut KadService, cfg: &KadServiceConfig) {
     let now = Instant::now();
     cleanup_tracked_out_requests(svc, now);
-
-    // Expire pending queries and mark failures.
-    let mut expired = Vec::new();
-    for (dest, deadline) in &svc.pending_reqs {
-        if *deadline <= now {
-            expired.push(dest.clone());
-        }
-    }
-    for dest in expired {
-        svc.pending_reqs.remove(&dest);
-        svc.routing.mark_failure_by_dest(&dest);
-        svc.routing.mark_queried_by_dest(&dest, now);
-        svc.stats_window.timeouts += 1;
-        tracing::trace!(to = %dest, "KAD2 REQ timed out; marking failure");
-    }
 
     // Evict dead entries to keep the table healthy.
     let evicted = svc.routing.evict(

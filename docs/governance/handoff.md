@@ -5,6 +5,14 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — KAD reply budgets and lookup tracking on `feature/transfer-integrity-sam`.
+  - Limit outgoing repliable datagrams to 31,744 bytes. Reserve KAD and obfuscation headers within 11,000 bytes for TCP or 8,192 bytes for UDP forwarding. The local macOS UDP limit was 9,216 bytes including the forwarding header.
+  - Page source and keyword results by encoded size, limit contact replies and count only sent source records. The next offset is the previous offset plus the encoded record count.
+  - Decode replies before consuming peer, request family and target matches. Serialize overlapping searches for the same peer and key because empty replies carry no search type.
+  - Start the timeout on activation and apply alpha to outstanding peers. Replies and expiry release slots. A rate-limited send can retry while transport errors propagate.
+  - Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 252 tests and the offline KAD smoke test. Reversed, malformed, duplicate and stale replies were exercised on loopback.
+  - Next, confirm pagination and delivery with live I2P peers. Without a wire request nonce, a delayed identical reply can still be indistinguishable from a later retry.
+
 - 2026-12-16 — SAM TCP datagram cancellation and KAD routing consistency on `feature/transfer-integrity-sam`.
   - Retain partial headers, binary payloads, oversized-frame discard counts and pending PONG writes on the socket. Control replies now share the same frame reader. A missing or invalid datagram size triggers the existing reconnect path.
   - Resolve ID and destination conflicts before changing either routing index. Report refused claims separately and keep prior keys and health out of accepted moves. A refused HELLO leaves the owner's metadata unchanged.

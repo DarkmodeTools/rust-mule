@@ -50,7 +50,7 @@ async fn refused_hello_does_not_refresh_another_destination_owner() {
         let hello = encode_kad2_hello(8, id, &owner.udp_dest);
         let packet = KadPacket::encode(KADEMLIA2_HELLO_RES, &hello);
         let payload = udp_crypto::encrypt_kad_packet(&packet, my_id, 0, key).unwrap();
-        track_outgoing_request(&mut svc, &dest, KADEMLIA2_HELLO_REQ, now, None);
+        track_outgoing_request(&mut svc, &dest, KADEMLIA2_HELLO_REQ, None, now, None);
         handle_inbound(&mut svc, &mut sock, dest.clone(), payload, crypto, &cfg)
             .await
             .unwrap();
@@ -355,30 +355,56 @@ fn tracked_out_request_requires_matching_response() {
     let now = Instant::now();
     let dest = "peer-a".to_string();
 
-    track_outgoing_request(&mut svc, &dest, KADEMLIA2_SEARCH_KEY_REQ, now, None);
-    assert!(consume_tracked_out_request(
+    track_outgoing_request(
         &mut svc,
         &dest,
-        KADEMLIA2_SEARCH_RES,
-        0,
-        now
-    ));
-    assert!(!consume_tracked_out_request(
-        &mut svc,
-        &dest,
-        KADEMLIA2_SEARCH_RES,
-        0,
-        now
-    ));
+        KADEMLIA2_SEARCH_KEY_REQ,
+        Some(KadId([7; 16])),
+        now,
+        None,
+    );
+    assert!(
+        consume_tracked_out_request(
+            &mut svc,
+            &dest,
+            KADEMLIA2_SEARCH_RES,
+            &[KADEMLIA2_SEARCH_KEY_REQ],
+            Some(KadId([7; 16])),
+            now
+        )
+        .is_some()
+    );
+    assert!(
+        consume_tracked_out_request(
+            &mut svc,
+            &dest,
+            KADEMLIA2_SEARCH_RES,
+            &[KADEMLIA2_SEARCH_KEY_REQ],
+            Some(KadId([7; 16])),
+            now
+        )
+        .is_none()
+    );
 
-    track_outgoing_request(&mut svc, &dest, KADEMLIA2_PUBLISH_SOURCE_REQ, now, None);
-    assert!(!consume_tracked_out_request(
+    track_outgoing_request(
         &mut svc,
         &dest,
-        KADEMLIA2_HELLO_RES,
-        0,
-        now
-    ));
+        KADEMLIA2_PUBLISH_SOURCE_REQ,
+        Some(KadId([7; 16])),
+        now,
+        None,
+    );
+    assert!(
+        consume_tracked_out_request(
+            &mut svc,
+            &dest,
+            KADEMLIA2_HELLO_RES,
+            &[KADEMLIA2_HELLO_REQ],
+            None,
+            now
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -854,22 +880,44 @@ fn tracked_out_cleanup_and_match_counters_are_reported() {
     let now = started + Duration::from_secs(5);
     let old = now - TRACKED_OUT_REQUEST_TTL - Duration::from_secs(1);
 
-    track_outgoing_request(&mut svc, "peer-old", KADEMLIA2_SEARCH_KEY_REQ, old, None);
-    track_outgoing_request(&mut svc, "peer-a", KADEMLIA2_SEARCH_KEY_REQ, now, None);
-    assert!(consume_tracked_out_request(
+    track_outgoing_request(
+        &mut svc,
+        "peer-old",
+        KADEMLIA2_SEARCH_KEY_REQ,
+        Some(KadId([7; 16])),
+        old,
+        None,
+    );
+    track_outgoing_request(
         &mut svc,
         "peer-a",
-        KADEMLIA2_SEARCH_RES,
-        0,
-        now
-    ));
-    assert!(!consume_tracked_out_request(
-        &mut svc,
-        "peer-b",
-        KADEMLIA2_SEARCH_RES,
-        0,
-        now
-    ));
+        KADEMLIA2_SEARCH_KEY_REQ,
+        Some(KadId([7; 16])),
+        now,
+        None,
+    );
+    assert!(
+        consume_tracked_out_request(
+            &mut svc,
+            "peer-a",
+            KADEMLIA2_SEARCH_RES,
+            &[KADEMLIA2_SEARCH_KEY_REQ],
+            Some(KadId([7; 16])),
+            now
+        )
+        .is_some()
+    );
+    assert!(
+        consume_tracked_out_request(
+            &mut svc,
+            "peer-b",
+            KADEMLIA2_SEARCH_RES,
+            &[KADEMLIA2_SEARCH_KEY_REQ],
+            Some(KadId([7; 16])),
+            now
+        )
+        .is_none()
+    );
 
     let st = status::build_status_impl(&mut svc, started);
     assert_eq!(st.tracked_out_matched, 1);
@@ -937,10 +985,14 @@ fn build_status_reports_pending_overdue_metrics() {
     let mut svc = KadService::new(KadId([0u8; 16]), rx);
     let started = Instant::now();
     let now = Instant::now();
-    svc.pending_reqs
-        .insert("peer-late".to_string(), now - Duration::from_millis(750));
-    svc.pending_reqs
-        .insert("peer-future".to_string(), now + Duration::from_secs(5));
+    svc.pending_reqs.insert(
+        ("peer-late".to_string(), KadId([1; 16])),
+        now - Duration::from_millis(750),
+    );
+    svc.pending_reqs.insert(
+        ("peer-future".to_string(), KadId([1; 16])),
+        now + Duration::from_secs(5),
+    );
 
     let st = status::build_status_impl(&mut svc, started);
     assert_eq!(st.pending, 2);
@@ -1181,4 +1233,249 @@ async fn source_reply_counts_only_sent_records_and_honors_offset() {
         .unwrap();
     assert_eq!(svc.stats_window.source_search_hits, 2);
     assert_eq!(svc.stats_window.source_search_results_served, 10);
+}
+
+#[tokio::test]
+async fn node_replies_match_peer_and_target_before_learning_or_consuming() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let peer = make_node(1, 8);
+    let dest = peer.udp_dest_b64();
+    let first = KadId([3; 16]);
+    let second = KadId([4; 16]);
+    for target in [first, second] {
+        assert!(
+            send_kad2_req(&mut svc, &mut sock, crypto, &cfg, 4, target, &peer)
+                .await
+                .unwrap()
+        );
+    }
+    let learned = KadId([5; 16]);
+    let reply = |target| {
+        let contact = crate::kad::wire::Kad2Contact {
+            node_id: learned,
+            kad_version: 8,
+            udp_dest: [5; I2P_DEST_LEN],
+        };
+        KadPacket::encode(KADEMLIA2_RES, &encode_kad2_res(target, &[contact]))
+    };
+    let mut broken = reply(first);
+    broken.pop();
+    for (sender, packet) in [
+        (dest.clone(), broken),
+        (make_node(2, 8).udp_dest_b64(), reply(first)),
+        (dest.clone(), reply(KadId([6; 16]))),
+    ] {
+        handle_inbound(&mut svc, &mut sock, sender, packet, crypto, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(svc.stats_window.tracked_out_matched, 0);
+        assert!(!svc.routing.contains_id(learned));
+    }
+    assert_eq!(svc.pending_reqs.len(), 2);
+    for (target, pending) in [(second, 1), (second, 1), (first, 0)] {
+        handle_inbound(
+            &mut svc,
+            &mut sock,
+            dest.clone(),
+            reply(target),
+            crypto,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(svc.pending_reqs.len(), pending);
+        assert_eq!(svc.stats_window.tracked_out_matched, 2 - pending as u64);
+    }
+    assert!(svc.routing.contains_id(learned));
+    assert_eq!(svc.stats_window.recv_ress, 2);
+}
+
+#[tokio::test]
+async fn expired_lookup_reply_cannot_clear_a_newer_target() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let peer = make_node(1, 8);
+    let old = KadId([3; 16]);
+    let new = KadId([4; 16]);
+    assert!(
+        send_kad2_req(&mut svc, &mut sock, crypto, &cfg, 4, old, &peer)
+            .await
+            .unwrap()
+    );
+    for deadline in svc.pending_reqs.values_mut() {
+        *deadline = Instant::now() - Duration::from_secs(1);
+    }
+    maintenance(&mut svc, &cfg).await;
+    assert!(
+        send_kad2_req(&mut svc, &mut sock, crypto, &cfg, 4, new, &peer)
+            .await
+            .unwrap()
+    );
+    let old_reply = KadPacket::encode(KADEMLIA2_RES, &encode_kad2_res(old, &[]));
+    handle_inbound(
+        &mut svc,
+        &mut sock,
+        peer.udp_dest_b64(),
+        old_reply,
+        crypto,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(svc.pending_reqs.len(), 1);
+    assert_eq!(svc.stats_window.tracked_out_matched, 0);
+    assert_eq!(svc.stats_window.timeouts, 1);
+}
+
+#[tokio::test]
+async fn search_replies_match_family_key_and_peer_in_reverse_order() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let peer = make_node(1, 8);
+    let dest = peer.udp_dest_b64();
+    let file = KadId([2; 16]);
+    let keyword = KadId([3; 16]);
+    let sender = KadId(peer.client_id);
+    for (op, key, payload, expected) in [
+        (
+            KADEMLIA2_SEARCH_SOURCE_REQ,
+            file,
+            encode_kad2_search_source_req(file, 0, 7),
+            true,
+        ),
+        (
+            KADEMLIA2_SEARCH_KEY_REQ,
+            keyword,
+            encode_kad2_search_key_req(keyword, 0),
+            true,
+        ),
+        // An empty result could not distinguish these two searches.
+        (
+            KADEMLIA2_SEARCH_KEY_REQ,
+            file,
+            encode_kad2_search_key_req(file, 0),
+            false,
+        ),
+    ] {
+        let sent = send_kad2_packet(
+            &mut svc, &mut sock, &cfg, &peer, crypto, op, key, &payload, None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.is_some(), expected);
+    }
+    let row = (KadId([4; 16]), [5; I2P_DEST_LEN], [6; I2P_DEST_LEN]);
+    let source = |key| crate::kad::wire::encode_kad2_search_res_sources(sender, key, &[row]);
+    let page = crate::kad::wire::encode_kad2_search_res_keyword(
+        sender,
+        keyword,
+        &[(file, "sample".into(), 7, None)],
+    );
+    let mut broken = source(file);
+    broken.pop();
+    for (body, count) in [
+        (broken, 0),
+        (source(keyword), 0),
+        (source(KadId([7; 16])), 0),
+        (page.clone(), 1),
+        (page, 1),
+        (source(file), 2),
+    ] {
+        let packet = KadPacket::encode(KADEMLIA2_SEARCH_RES, &body);
+        handle_inbound(&mut svc, &mut sock, dest.clone(), packet, crypto, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(svc.stats_window.tracked_out_matched, count);
+    }
+    assert!(svc.sources_by_file.contains_key(&file));
+    assert!(!svc.sources_by_file.contains_key(&keyword));
+    assert_eq!(svc.stats_window.recv_search_ress, 2);
+}
+
+#[tokio::test]
+async fn publish_acks_require_matching_shape_and_echoed_id() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let dest = make_node(1, 8).udp_dest_b64();
+    let file = KadId([2; 16]);
+    let key = KadId([3; 16]);
+    for (op, target) in [
+        (KADEMLIA2_PUBLISH_KEY_REQ, key),
+        (KADEMLIA2_PUBLISH_SOURCE_REQ, file),
+    ] {
+        track_outgoing_request(&mut svc, &dest, op, Some(target), Instant::now(), None);
+    }
+    for (body, count) in [
+        (encode_kad2_publish_res_for_key(file, 0), 0),
+        (encode_kad2_publish_res_for_source(key, 1, 1, 0), 0),
+        (encode_kad2_publish_res_for_source(file, 1, 1, 0), 1),
+        (encode_kad2_publish_res_for_key(key, 0), 2),
+    ] {
+        let packet = KadPacket::encode(KADEMLIA2_PUBLISH_RES, &body);
+        handle_inbound(&mut svc, &mut sock, dest.clone(), packet, crypto, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(svc.stats_window.tracked_out_matched, count);
+    }
+}
+
+#[tokio::test]
+async fn queued_lookup_gets_a_fresh_window_and_respects_outstanding_alpha() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let now = Instant::now();
+    for i in 1..=8 {
+        svc.routing.upsert(make_node(i, 8), now);
+    }
+    let target = KadId([8; 16]);
+    let queued = now - Duration::from_secs(cfg.req_timeout_secs * 2);
+    start_lookup(&mut svc, target, LookupKind::Debug, Some(2), queued);
+    tick_lookups(&mut svc, &mut sock, crypto, &cfg)
+        .await
+        .unwrap();
+    let task = svc
+        .active_lookup
+        .as_ref()
+        .expect("queued time is not active time");
+    assert!(task.started_at >= now);
+    assert_eq!(task.inflight.len(), 2);
+    tick_lookups(&mut svc, &mut sock, crypto, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(svc.pending_reqs.len(), 2);
+    let ((expired, _), deadline) = svc.pending_reqs.iter_mut().next().unwrap();
+    let expired = expired.clone();
+    *deadline = now;
+    tick_lookups(&mut svc, &mut sock, crypto, &cfg)
+        .await
+        .unwrap();
+    let task = svc.active_lookup.as_ref().unwrap();
+    assert_eq!(task.inflight.len(), 2);
+    assert!(!task.inflight.contains(&expired));
+    assert_eq!(svc.stats_window.sent_reqs, 3);
+    assert_eq!(svc.stats_window.timeouts, 1);
+}
+
+#[tokio::test]
+async fn lookup_reclaims_slot_when_expiry_runs_during_dispatch() {
+    let (mut svc, mut sock, _bridge, crypto, cfg) = loopback_kad().await;
+    let now = Instant::now();
+    for i in 1..=3 {
+        svc.routing.upsert(make_node(i, 8), now);
+    }
+    start_lookup(&mut svc, KadId([6; 16]), LookupKind::Debug, Some(1), now);
+    tick_lookups(&mut svc, &mut sock, crypto, &cfg)
+        .await
+        .unwrap();
+    // A dispatch owns the task locally while its send path cleans up
+    // expired requests. The next tick must not count a phantom request.
+    let active = svc.active_lookup.take().unwrap();
+    let original = active.inflight.iter().next().unwrap().clone();
+    *svc.pending_reqs.values_mut().next().unwrap() = now;
+    cleanup_tracked_out_requests(&mut svc, Instant::now());
+    svc.active_lookup = Some(active);
+    tick_lookups(&mut svc, &mut sock, crypto, &cfg)
+        .await
+        .unwrap();
+    let inflight = &svc.active_lookup.as_ref().unwrap().inflight;
+    assert_eq!(inflight.len(), 1);
+    assert!(!inflight.contains(&original));
+    assert_eq!(svc.stats_window.sent_reqs, 2);
+    assert_eq!(svc.stats_window.timeouts, 1);
 }

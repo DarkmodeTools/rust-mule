@@ -104,35 +104,9 @@ pub(super) async fn handle_inbound_impl(
         );
         return Ok(());
     }
-    if !consume_tracked_out_request(svc, &from_dest_b64, pkt.opcode, pkt.payload.len(), now) {
-        let (expected_request_opcodes, peer_tracked_requests, total_tracked_requests) = svc
-            .last_unmatched_response
-            .as_ref()
-            .filter(|d| d.from_dest_b64 == from_dest_b64 && d.response_opcode == pkt.opcode)
-            .map(|d| {
-                (
-                    d.expected_request_opcodes
-                        .iter()
-                        .map(|op| kad_opcode_name(*op))
-                        .collect::<Vec<_>>(),
-                    d.peer_tracked_requests,
-                    d.total_tracked_requests,
-                )
-            })
-            .unwrap_or_else(|| (Vec::new(), 0, 0));
-        tracing::debug!(
-            event = "kad_inbound_drop",
-            from = %crate::i2p::b64::short(&from_dest_b64),
-            opcode = format_args!("0x{:02x}", pkt.opcode),
-            opcode_name = kad_opcode_name(pkt.opcode),
-            reason = "unrequested_response",
-            expected_request_opcodes = ?expected_request_opcodes,
-            peer_tracked_requests,
-            total_tracked_requests,
-            "dropped inbound KAD packet"
-        );
-        return Ok(());
-    }
+    let match_reply = |svc: &mut KadService, expected: &[u8], target: Option<KadId>| {
+        consume_tracked_out_request(svc, &from_dest_b64, pkt.opcode, expected, target, now)
+    };
 
     // A packet carrying a node ID must pass the ownership checks before
     // it can refresh keys, liveness or HELLO state for this destination.
@@ -145,9 +119,16 @@ pub(super) async fn handle_inbound_impl(
             valid_receiver_key,
         );
     };
-    if !matches!(
+    // Only requests without a sender ID can be refreshed here. Responses
+    // must decode and match an outstanding request first.
+    if matches!(
         pkt.opcode,
-        KADEMLIA2_BOOTSTRAP_RES | KADEMLIA2_HELLO_REQ | KADEMLIA2_HELLO_RES | KADEMLIA2_REQ
+        KADEMLIA2_BOOTSTRAP_REQ
+            | KADEMLIA2_PING
+            | KADEMLIA2_SEARCH_SOURCE_REQ
+            | KADEMLIA2_SEARCH_KEY_REQ
+            | KADEMLIA2_PUBLISH_SOURCE_REQ
+            | KADEMLIA2_PUBLISH_KEY_REQ
     ) {
         refresh_sender(&mut svc.routing);
     }
@@ -251,7 +232,9 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_BOOTSTRAP_RES => {
-            if let Ok(res) = decode_kad2_bootstrap_res(&pkt.payload) {
+            if let Ok(res) = decode_kad2_bootstrap_res(&pkt.payload)
+                && match_reply(svc, &[KADEMLIA2_BOOTSTRAP_REQ], None).is_some()
+            {
                 svc.stats_window.recv_bootstrap_ress += 1;
                 svc.stats_window.bootstrap_contacts += res.contacts.len() as u64;
 
@@ -344,7 +327,7 @@ pub(super) async fn handle_inbound_impl(
             .await
             .is_ok_and(|sent| sent)
             {
-                track_outgoing_request(svc, &from_dest_b64, KADEMLIA2_HELLO_RES, now, None);
+                track_outgoing_request(svc, &from_dest_b64, KADEMLIA2_HELLO_RES, None, now, None);
             }
         }
 
@@ -357,6 +340,9 @@ pub(super) async fn handle_inbound_impl(
                 }
             };
 
+            if match_reply(svc, &[KADEMLIA2_HELLO_REQ], None).is_none() {
+                return Ok(());
+            }
             learn_hello(svc, &hello);
 
             let misc = hello.tags.get(&TAG_KADMISCOPTIONS).copied().unwrap_or(0) as u8;
@@ -402,7 +388,10 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_HELLO_RES_ACK => {
-            svc.routing.mark_seen_by_dest(&from_dest_b64, now);
+            if pkt.payload.len() < 17 || match_reply(svc, &[KADEMLIA2_HELLO_RES], None).is_none() {
+                return Ok(());
+            }
+            refresh_sender(&mut svc.routing);
             svc.stats_window.recv_hello_acks += 1;
             tracing::debug!(
                 from = %crate::i2p::b64::short(&from_dest_b64),
@@ -500,10 +489,13 @@ pub(super) async fn handle_inbound_impl(
                 }
             };
             let target = res.target;
+            if match_reply(svc, &[KADEMLIA2_REQ], Some(target)).is_none() {
+                return Ok(());
+            }
+            refresh_sender(&mut svc.routing);
             let contacts = res.contacts;
             let mut contact_ids = Vec::with_capacity(contacts.len());
             tracing::trace!(from = %from_dest_b64, contacts = contacts.len(), "got KAD2 RES");
-            svc.pending_reqs.remove(&from_dest_b64);
             svc.stats_window.recv_ress += 1;
             svc.stats_window.res_contacts += contacts.len() as u64;
             svc.routing.mark_seen_by_dest(&from_dest_b64, now);
@@ -627,7 +619,9 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_PONG => {
-            svc.routing.mark_seen_by_dest(&from_dest_b64, now);
+            if pkt.payload.is_empty() && match_reply(svc, &[KADEMLIA2_PING], None).is_some() {
+                refresh_sender(&mut svc.routing);
+            }
         }
 
         KADEMLIA2_PUBLISH_KEY_REQ => {
@@ -1022,16 +1016,6 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_SEARCH_RES => {
-            svc.routing.mark_seen_by_dest(&from_dest_b64, now);
-            if let Err(err) =
-                maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
-            {
-                tracing::debug!(
-                    error = %err,
-                    from = %crate::i2p::b64::short(&from_dest_b64),
-                    "failed HELLO preflight on SEARCH_RES"
-                );
-            }
             let res: Kad2SearchRes = match decode_kad2_search_res(&pkt.payload) {
                 Ok(r) => r,
                 Err(err) => {
@@ -1046,6 +1030,31 @@ pub(super) async fn handle_inbound_impl(
                 }
             };
 
+            let expected: &[u8] = if res.results.is_empty() {
+                // Empty pages have no result tags. The sender serializes
+                // searches sharing the same peer and key.
+                &[KADEMLIA2_SEARCH_KEY_REQ, KADEMLIA2_SEARCH_SOURCE_REQ]
+            } else if res.results.iter().all(|r| r.tags.best_udp_dest().is_some()) {
+                &[KADEMLIA2_SEARCH_SOURCE_REQ]
+            } else if res.results.iter().all(|r| {
+                r.tags.best_udp_dest().is_none()
+                    && r.tags.filename.is_some()
+                    && r.tags.file_size.is_some()
+            }) {
+                &[KADEMLIA2_SEARCH_KEY_REQ]
+            } else {
+                svc.stats_window.dropped_unparsable += 1;
+                return Ok(());
+            };
+            let Some(request) = match_reply(svc, expected, Some(res.key)) else {
+                return Ok(());
+            };
+            refresh_sender(&mut svc.routing);
+            if let Err(err) =
+                maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
+            {
+                tracing::debug!(error = %err, "failed HELLO preflight on SEARCH_RES");
+            }
             svc.stats_window.recv_search_ress += 1;
             let results_len = res.results.len();
             svc.stats_window.search_results += results_len as u64;
@@ -1129,7 +1138,7 @@ pub(super) async fn handle_inbound_impl(
             if inserted_keywords > 0 {
                 svc.stats_window.new_keyword_results += inserted_keywords;
             }
-            if source_results_in_packet > 0 || svc.source_probe_by_file.contains_key(&res.key) {
+            if request == KADEMLIA2_SEARCH_SOURCE_REQ {
                 on_source_search_response(
                     svc,
                     res.key,
@@ -1163,16 +1172,6 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_PUBLISH_RES => {
-            svc.routing.mark_seen_by_dest(&from_dest_b64, now);
-            if let Err(err) =
-                maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
-            {
-                tracing::debug!(
-                    error = %err,
-                    from = %crate::i2p::b64::short(&from_dest_b64),
-                    "failed HELLO preflight on PUBLISH_RES"
-                );
-            }
             // Publish results can be different shapes (key/source/notes).
             // - Key:   <u128 key><u8 load>
             // - Source: <u128 file><u32 sources><u32 complete><u8 load>
@@ -1191,8 +1190,12 @@ pub(super) async fn handle_inbound_impl(
                             return Ok(());
                         }
                     };
+                    if match_reply(svc, &[KADEMLIA2_PUBLISH_KEY_REQ], Some(res.key)).is_none() {
+                        return Ok(());
+                    }
                     svc.stats_window.recv_publish_key_ress += 1;
                     if let Some(job) = svc.keyword_jobs.get_mut(&res.key)
+                        && job.sent_to_publish.contains(&from_dest_b64)
                         && !job.got_publish_ack
                     {
                         if let Some(publish) = job.publish.as_ref() {
@@ -1228,6 +1231,9 @@ pub(super) async fn handle_inbound_impl(
                             return Ok(());
                         }
                     };
+                    if match_reply(svc, &[KADEMLIA2_PUBLISH_SOURCE_REQ], Some(res.file)).is_none() {
+                        return Ok(());
+                    }
                     svc.stats_window.recv_publish_ress += 1;
                     on_source_publish_response(svc, res.file, &from_dest_b64, now);
                     tracing::debug!(
@@ -1245,7 +1251,14 @@ pub(super) async fn handle_inbound_impl(
                         len = pkt.payload.len(),
                         "unhandled KAD2 PUBLISH_RES shape"
                     );
+                    return Ok(());
                 }
+            }
+            refresh_sender(&mut svc.routing);
+            if let Err(err) =
+                maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
+            {
+                tracing::debug!(error = %err, "failed HELLO preflight on PUBLISH_RES");
             }
         }
 
