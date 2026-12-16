@@ -43,6 +43,11 @@ Implement an iMule-compatible Kademlia (KAD) overlay over **I2P only**, using **
 
 ## Status
 
+- 2026-12-16 — Added the [iMule compatibility review and checklist](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md#work-checklist) for iMule 2.3.1.5 and 2.3.3.4, main `d440208` and PR #77 at `97998c4`.
+  - CI uses Ubuntu 24.04 for UI smoke tests because Playwright 1.58.2 cannot install Chromium on Ubuntu 26.04. All smoke tests remain enabled.
+  - Prioritize KAD reply sizes, multi-packet searches, endpoint selection and HELLO verification before merging #77.
+  - Keep iMule data separate until legacy metadata detection and recovery are tested on copies. Live mixed-client tests remain open.
+
 - Status (2026-03-20): Download phase 2 now has a real end-to-end transfer baseline on
   `feature/download-phase2-transfer`.
   - `src/download/transfer.rs` provides eD2k-style transfer framing, request helpers, and focused
