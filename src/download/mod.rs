@@ -1,5 +1,6 @@
 pub mod errors;
 pub mod hash;
+pub mod legacy;
 pub mod protocol;
 pub mod service;
 pub mod store;

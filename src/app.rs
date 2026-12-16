@@ -187,6 +187,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
     // `data/sam.keys`), which causes the router to reject sessions with "duplicate destination".
     let lock_path = Path::new(&config.general.data_dir).join("rust-mule.lock");
     let _instance_lock = SingleInstanceLock::acquire(&lock_path)?;
+    crate::download::legacy::check_native_directory(Path::new(&config.general.data_dir))?;
     tracing::info!(
         event = "instance_lock_acquired",
         path = %lock_path.display(),
