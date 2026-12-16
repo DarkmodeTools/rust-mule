@@ -8,7 +8,14 @@ pub(super) const PART_SIZE: usize = 9_728_000;
 
 /// Hash a stream with bounded memory, including the trailing empty part for
 /// exact multiples of PART_SIZE. A shorter single part uses its own digest.
-pub fn file_id(mut input: impl Read) -> io::Result<[u8; 16]> {
+pub fn file_id(input: impl Read) -> io::Result<[u8; 16]> {
+    file_id_with_parts(input, |_| {})
+}
+
+pub(super) fn file_id_with_parts(
+    mut input: impl Read,
+    mut on_part: impl FnMut([u8; 16]),
+) -> io::Result<[u8; 16]> {
     let mut buf = [0u8; 8192];
     let mut root = Md4::new();
     let mut part = Md4::new();
@@ -22,6 +29,7 @@ pub fn file_id(mut input: impl Read) -> io::Result<[u8; 16]> {
                 if !multipart {
                     return Ok(last);
                 }
+                on_part(last);
                 root.update(&last);
                 return Ok(root.finalize());
             }
@@ -29,7 +37,9 @@ pub fn file_id(mut input: impl Read) -> io::Result<[u8; 16]> {
                 part.update(&buf[..n]);
                 remaining -= n;
                 if remaining == 0 {
-                    root.update(&part.finalize());
+                    let digest = part.finalize();
+                    on_part(digest);
+                    root.update(&digest);
                     multipart = true;
                     remaining = PART_SIZE;
                     part = Md4::new();

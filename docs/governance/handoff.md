@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — Opt-in staged downloads on `feature/imule-download-engine` from merged #79.
+  - Set `general.download_storage = "imule"` to resume existing slots under `data_dir/imule`. Native JSON remains the default. Keep the workspace locked and retain all staged files. Create, cancel and delete are disabled in this mode.
+  - Sync received bytes before saving binary gaps. Recheck newly closed parts and verify the source and incoming copy before recording completion in the workspace's binary `known.met`.
+  - Formatting, strict Clippy, 301 local tests and offline KAD smoke passed. Coverage includes restart with leases, damaged parts, path redirection, name collisions and interrupted publication.
+  - Next, test handoff with disposable copies from both iMule versions. Live transfers also need the peer greeting and fragmented block handling.
+
 - 2026-12-16 — Writable legacy recovery on disposable copies in `feature/imule-legacy-storage`.
   - Use `imule_part_recover stage` with a new directory outside the source tree. Rehash independent payload copies, preserve seed bytes and publish the workspace marker last. Use `repair` only on marked copies.
   - Hold the application lock across the session. Sync temporary siblings and rename each one atomically. Rotate validated metadata before primary replacement. Protect the only good backup or hashset and leave the native queue separate.

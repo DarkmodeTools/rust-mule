@@ -8,7 +8,7 @@ At the reviewed commit, Rust-Mule handled a SAM 3.0 stream accept and a datagram
 
 **Keep existing iMule directories separate.** At the reviewed revision, Rust-Mule skipped binary part metadata and could rename a valid binary `known.met` to `known.met.corrupt.<timestamp>`. Both behaviors were reproduced with disposable files. The rename preserves bytes but removes the file from the path iMule expects. No personal data files were used.
 
-**Implementation update** — PR #77 merged after CI passed. The loopback 12+1 search recovered all 13 sources with one match and zero unmatched replies. The previous result was 12 sources with one unmatched reply. The [storage policy](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md) describes native file protection and the first binary readers and writers. Cross-client resume still needs verification.
+**Implementation update** — PR #77 merged after CI passed. The loopback 12+1 search recovered all 13 sources with one match and zero unmatched replies. The previous result was 12 sources with one unmatched reply. The [storage policy](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md) describes native file protection and opt-in resume of staged binary downloads. Cross-client resume still needs verification.
 
 ## Work checklist
 
@@ -28,7 +28,8 @@ The numbers refer to the findings below. The first group concerns the KAD change
 - [x] Recover a primary or backup on copies, reconcile the payload length and preserve original metadata, payloads and seeds (9).
 - [x] Validate supplied hashsets and reopen damaged completed parts during [read-only inspection](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#inspect-a-stopped-download) (10).
 - [x] [Stage writable recovery on disposable copies](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#stage-and-repair-disposable-copies) with exclusive writer ownership, atomic metadata replacement, backup rotation and opaque seed preservation (9).
-- [ ] Connect legacy storage to the download engine. Verify the final eD2k ID before publishing resumed downloads and test cross-client handoff (9–10).
+- [x] Connect [staged legacy storage](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#resume-staged-downloads) to the download engine. Verify the final eD2k ID before publishing resumed downloads (9–10).
+- [ ] Test handoff in both directions with stopped copies from each reference client (9–10).
 - [ ] Read versioned nodes files and bootstrap variants from both clients. Retain v2 round-trip coverage (11).
 
 ### Complete peer transfers and mixed-client testing
