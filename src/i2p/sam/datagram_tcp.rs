@@ -1,3 +1,4 @@
+use super::datagram::ensure_outbound_payload_size;
 use crate::i2p::sam::protocol::{SamCommand, SamReply};
 use crate::i2p::sam::{SamDatagramRecv, SamError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,6 +15,22 @@ pub struct SamDatagramTcp {
     io_timeout: Duration,
     hello_done: bool,
     session_id: String,
+    // KAD can drop recv() at any await. Keep every consumed byte (or its
+    // decoded state) here until the complete frame is returned.
+    line: Vec<u8>,
+    incoming: Option<IncomingDatagram>,
+    pending_pong: Option<std::io::Cursor<Vec<u8>>>,
+}
+
+struct IncomingDatagram {
+    remaining: usize,
+    // Oversize datagrams are drained without allocating their payload.
+    packet: Option<SamDatagramRecv>,
+}
+
+enum Frame {
+    Control(SamReply),
+    Datagram(SamDatagramRecv),
 }
 
 const MAX_DGRAM_TCP_SIZE: usize = 64 * 1024;
@@ -31,6 +48,9 @@ impl SamDatagramTcp {
             io_timeout: Duration::from_secs(8),
             hello_done: false,
             session_id: String::new(),
+            line: Vec::new(),
+            incoming: None,
+            pending_pong: None,
         })
     }
 
@@ -125,7 +145,8 @@ impl SamDatagramTcp {
                 "must create a DATAGRAM session before sending",
             ));
         }
-        ensure_datagram_payload_size(payload.len())?;
+        ensure_outbound_payload_size(payload.len())?;
+        self.flush_pending_pong().await?;
 
         let header = format!(
             "DATAGRAM SEND DESTINATION={} SIZE={}\n",
@@ -157,114 +178,85 @@ impl SamDatagramTcp {
         Ok(())
     }
 
-    /// Receive an incoming datagram from the SAM TCP connection.
+    /// Cancellation safe. Bootstrap deadlines and service ticks can interrupt
+    /// a read anywhere, including between the header and its binary payload.
     pub async fn recv(&mut self) -> Result<SamDatagramRecv, SamError> {
         loop {
-            // Intentionally do not apply `io_timeout` here.
-            //
-            // Higher-level code (e.g. bootstrap loops) should apply its own timeout/deadline
-            // around `recv()`. This avoids turning "no traffic yet" into a hard error.
-            let line_bytes = self.read_line_blocking_bytes().await?;
-            let line = match bytes_to_utf8_line(&line_bytes) {
-                Some(s) => s,
-                None => {
-                    // Non-UTF8 here means the DATAGRAM stream framing is no longer trustworthy
-                    // (payload bytes consumed as line data). Force reconnect so we don't spin
-                    // dropping frames indefinitely on a desynced stream.
-                    return Err(SamError::FramingDesync {
-                        what: "invalid UTF-8 line",
-                        details: format!(
-                            "len={} head_hex={}",
-                            line_bytes.len(),
-                            hex_head(&line_bytes, 24)
-                        ),
-                    });
+            match self.read_frame().await {
+                Ok(Frame::Datagram(packet)) => return Ok(packet),
+                Ok(Frame::Control(reply)) => {
+                    tracing::debug!(raw = %reply.raw_redacted(), "ignoring unexpected SAM control frame");
                 }
-            };
+                Err(SamError::BadFrame { what, .. }) => {
+                    tracing::warn!(what, "ignoring malformed SAM control line");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
-            if let Some(pong_line) = build_pong_line_for_ping(&line) {
-                tracing::debug!(raw = %line.trim(), "received SAM PING; sending PONG");
-                self.send_line_lf(&pong_line).await?;
+    // Both command replies and datagrams share the TCP byte stream. Only
+    // read another line after consuming exactly the previous SIZE bytes.
+    async fn read_frame(&mut self) -> Result<Frame, SamError> {
+        loop {
+            self.flush_pending_pong().await?;
+            if let Some(body) = &mut self.incoming {
+                while body.remaining > 0 {
+                    let buf = self
+                        .reader
+                        .fill_buf()
+                        .await
+                        .map_err(|e| SamError::io("read DATAGRAM payload", e))?;
+                    if buf.is_empty() {
+                        return Err(SamError::Closed);
+                    }
+                    let n = body.remaining.min(buf.len());
+                    if let Some(packet) = &mut body.packet {
+                        packet.payload.extend_from_slice(&buf[..n]);
+                    }
+                    self.reader.consume(n);
+                    body.remaining -= n;
+                }
+                let packet = body.packet.take();
+                self.incoming = None;
+                if let Some(packet) = packet {
+                    return Ok(Frame::Datagram(packet));
+                }
                 continue;
             }
 
-            let reply = match SamReply::parse(&line) {
-                Ok(r) => r,
-                Err(err) => {
-                    // The SAM bridge should never send malformed frames, but in practice we may
-                    // occasionally see junk/partial lines (esp. around network hiccups).
-                    // Don't crash the whole app; keep reading.
-                    tracing::warn!(error = %err, raw = %line.trim(), "bad SAM frame; skipping");
-                    continue;
-                }
-            };
-
-            if reply.verb == "DATAGRAM" && reply.kind == "RECEIVED" {
-                let Some(from_destination) = reply.kv.get("DESTINATION").cloned() else {
-                    return Err(SamError::FramingDesync {
-                        what: "DATAGRAM RECEIVED missing DESTINATION",
-                        details: reply.raw_redacted(),
-                    });
-                };
-
-                let Some(size_raw) = reply.kv.get("SIZE") else {
-                    return Err(SamError::FramingDesync {
-                        what: "DATAGRAM RECEIVED missing SIZE",
-                        details: reply.raw_redacted(),
-                    });
-                };
-
-                let size: usize = match size_raw.parse() {
-                    Ok(s) => s,
-                    Err(err) => {
-                        tracing::warn!(error = %err, raw = %reply.raw_redacted(), "bad SIZE in DATAGRAM RECEIVED; skipping");
-                        continue;
-                    }
-                };
-
-                if size > MAX_DGRAM_TCP_SIZE {
-                    tracing::warn!(
-                        size,
-                        max = MAX_DGRAM_TCP_SIZE,
-                        raw = %reply.raw_redacted(),
-                        "DATAGRAM RECEIVED too large; skipping"
-                    );
-
-                    // Best-effort: discard payload to keep framing intact.
-                    let mut remaining = size;
-                    let mut buf = [0u8; 4096];
-                    while remaining > 0 {
-                        let n = remaining.min(buf.len());
-                        self.reader
-                            .read_exact(&mut buf[..n])
-                            .await
-                            .map_err(|e| SamError::io("discard oversized DATAGRAM payload", e))?;
-                        remaining -= n;
-                    }
-                    continue;
-                }
-
-                let mut payload = vec![0u8; size];
-                self.reader
-                    .read_exact(&mut payload)
-                    .await
-                    .map_err(|e| SamError::io("read DATAGRAM payload", e))?;
-
-                return Ok(SamDatagramRecv {
-                    from_destination,
-                    from_port: None,
-                    to_port: None,
-                    payload,
-                });
+            let line = self.read_line().await?;
+            if let Some(pong) = build_pong_line_for_ping(&line) {
+                self.pending_pong = Some(std::io::Cursor::new(format!("{pong}\n").into_bytes()));
+                continue;
             }
-
-            // We expect some control replies while creating the session; after that, most frames
-            // should be `DATAGRAM RECEIVED`. Be tolerant and keep going.
-            tracing::debug!(
-                raw = %reply.raw_redacted(),
-                "ignoring unexpected SAM frame on DATAGRAM socket"
-            );
+            let reply = SamReply::parse(&line).map_err(|err| {
+                if line.starts_with("DATAGRAM RECEIVED") {
+                    SamError::FramingDesync {
+                        what: "malformed DATAGRAM RECEIVED header",
+                        details: format!("{} bytes", line.len()),
+                    }
+                } else {
+                    err
+                }
+            })?;
+            if reply.verb != "DATAGRAM" || reply.kind != "RECEIVED" {
+                return Ok(Frame::Control(reply));
+            }
+            self.incoming = Some(IncomingDatagram::from_header(reply)?);
         }
+    }
+
+    // A cancelled PONG must finish before any following command or datagram.
+    async fn flush_pending_pong(&mut self) -> Result<(), SamError> {
+        if let Some(bytes) = &mut self.pending_pong {
+            timeout(self.io_timeout, self.writer.write_all_buf(bytes))
+                .await
+                .map_err(|_| SamError::timeout("write PONG", self.io_timeout))?
+                .map_err(|e| SamError::io("write PONG", e))?;
+            self.pending_pong = None;
+        }
+        Ok(())
     }
 
     async fn send_cmd(
@@ -286,31 +278,15 @@ impl SamDatagramTcp {
         // iMule uses `\n` here; SAM implementations accept both. Avoid `\r` to keep framing strict.
         self.send_line_lf(&line).await?;
 
-        // Read frames until we see the reply we were waiting for. If a datagram shows up, buffer
-        // it by logging and dropping it (session creation happens before bootstrap traffic anyway).
+        // Session setup/teardown ignores unsolicited datagrams, including
+        // their binary payloads. Apply the timeout only to command replies.
         loop {
-            let reply_line_bytes = self.read_line_timeout_bytes().await?;
-            let Some(reply_line) = bytes_to_utf8_line(&reply_line_bytes) else {
-                return Err(SamError::FramingDesync {
-                    what: "control reply invalid UTF-8",
-                    details: format!(
-                        "expected={expected_verb} len={} head_hex={}",
-                        reply_line_bytes.len(),
-                        hex_head(&reply_line_bytes, 24)
-                    ),
-                });
-            };
-
-            if let Some(pong_line) = build_pong_line_for_ping(&reply_line) {
-                tracing::debug!(raw = %reply_line.trim(), "received SAM PING; sending PONG");
-                self.send_line_lf(&pong_line).await?;
+            let frame = timeout(self.io_timeout, self.read_frame())
+                .await
+                .map_err(|_| SamError::timeout("read SAM reply", self.io_timeout))??;
+            let Frame::Control(reply) = frame else {
                 continue;
-            }
-
-            let reply: SamReply = SamReply::parse(&reply_line).map_err(|e| SamError::BadFrame {
-                what: "control reply parse failed",
-                raw: format!("to={line_dbg} err={e}"),
-            })?;
+            };
             tracing::debug!(raw = %reply.raw_redacted(), "SAM(TCP-DGRAM) <-");
 
             if reply.verb == expected_verb {
@@ -327,6 +303,7 @@ impl SamDatagramTcp {
     }
 
     async fn send_line_lf(&mut self, line: &str) -> Result<(), SamError> {
+        self.flush_pending_pong().await?;
         let payload = format!("{line}\n");
         match timeout(self.io_timeout, async {
             self.writer
@@ -347,61 +324,70 @@ impl SamDatagramTcp {
         Ok(())
     }
 
-    async fn read_line_timeout_bytes(&mut self) -> Result<Vec<u8>, SamError> {
-        match timeout(self.io_timeout, async {
-            let mut buf = Vec::new();
-            let n = self
-                .reader
-                .read_until(b'\n', &mut buf)
-                .await
-                .map_err(|e| SamError::io("read SAM line", e))?;
-            if n == 0 {
-                return Err(SamError::Closed);
-            }
-            if buf.len() > MAX_SAM_LINE_LEN {
-                return Err(SamError::FramingDesync {
-                    what: "SAM line too long",
-                    details: format!("{} bytes", buf.len()),
-                });
-            }
-            Ok::<Vec<u8>, SamError>(trim_crlf_bytes(buf))
-        })
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => Err(SamError::timeout("read SAM line", self.io_timeout)),
-        }
-    }
-
-    async fn read_line_blocking_bytes(&mut self) -> Result<Vec<u8>, SamError> {
-        let mut buf = Vec::new();
-        let n = self
-            .reader
-            .read_until(b'\n', &mut buf)
+    async fn read_line(&mut self) -> Result<String, SamError> {
+        // read_until appends to the same buffer when the caller retries.
+        // Count earlier fragments against the limit, even without a newline.
+        let remaining = (MAX_SAM_LINE_LEN + 1).saturating_sub(self.line.len());
+        (&mut self.reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
             .await
             .map_err(|e| SamError::io("read SAM line", e))?;
-        if n == 0 {
-            return Err(SamError::Closed);
-        }
-        if buf.len() > MAX_SAM_LINE_LEN {
+        if self.line.len() > MAX_SAM_LINE_LEN {
             return Err(SamError::FramingDesync {
                 what: "SAM line too long",
-                details: format!("{} bytes", buf.len()),
+                details: format!("{} bytes", self.line.len()),
             });
         }
-        Ok(trim_crlf_bytes(buf))
+        if !self.line.ends_with(b"\n") {
+            return Err(SamError::Closed);
+        }
+        let mut bytes = std::mem::take(&mut self.line);
+        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        String::from_utf8(bytes).map_err(|err| SamError::FramingDesync {
+            what: "invalid UTF-8 line",
+            details: format!("{} bytes", err.as_bytes().len()),
+        })
     }
 }
 
-fn trim_crlf_bytes(mut b: Vec<u8>) -> Vec<u8> {
-    while matches!(b.last(), Some(b'\n' | b'\r')) {
-        b.pop();
+impl IncomingDatagram {
+    fn from_header(reply: SamReply) -> Result<Self, SamError> {
+        let from_destination =
+            reply
+                .kv
+                .get("DESTINATION")
+                .ok_or_else(|| SamError::FramingDesync {
+                    what: "DATAGRAM RECEIVED missing DESTINATION",
+                    details: reply.raw_redacted(),
+                })?;
+        let remaining = reply
+            .kv
+            .get("SIZE")
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| SamError::FramingDesync {
+                what: "DATAGRAM RECEIVED missing or invalid SIZE",
+                details: reply.raw_redacted(),
+            })?;
+        let packet = if remaining <= MAX_DGRAM_TCP_SIZE {
+            Some(SamDatagramRecv {
+                from_destination: from_destination.clone(),
+                from_port: None,
+                to_port: None,
+                payload: Vec::with_capacity(remaining),
+            })
+        } else {
+            tracing::warn!(
+                size = remaining,
+                max = MAX_DGRAM_TCP_SIZE,
+                "discarding oversized SAM datagram"
+            );
+            None
+        };
+        Ok(Self { remaining, packet })
     }
-    b
-}
-
-fn bytes_to_utf8_line(b: &[u8]) -> Option<String> {
-    std::str::from_utf8(b).ok().map(|s| s.to_string())
 }
 
 fn build_pong_line_for_ping(line: &str) -> Option<String> {
@@ -418,31 +404,154 @@ fn build_pong_line_for_ping(line: &str) -> Option<String> {
     }
 }
 
-fn ensure_datagram_payload_size(payload_len: usize) -> Result<(), SamError> {
-    if payload_len > MAX_DGRAM_TCP_SIZE {
-        return Err(SamError::protocol(format!(
-            "DATAGRAM payload too large: {payload_len} > {MAX_DGRAM_TCP_SIZE}"
-        )));
-    }
-    Ok(())
-}
-
-fn hex_head(b: &[u8], max: usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for (i, v) in b.iter().take(max).enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let _ = write!(&mut out, "{v:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{build_pong_line_for_ping, ensure_datagram_payload_size};
-    use crate::i2p::sam::SamError;
+    use super::*;
+    use crate::i2p::sam::SamKadSocket;
+    use tokio::net::TcpListener;
+
+    async fn loopback_pair() -> (SamDatagramTcp, TcpStream) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = SamDatagramTcp::connect("127.0.0.1", server.local_addr().unwrap().port())
+            .await
+            .unwrap();
+        let (bridge, _) = server.accept().await.unwrap();
+        (client, bridge)
+    }
+
+    // Make the fragment readable first. Poll recv until it needs more input,
+    // then let another select branch win, just like the KAD maintenance tick.
+    async fn interrupt(sock: &mut SamDatagramTcp, bridge: &mut TcpStream, fragment: &[u8]) {
+        bridge.write_all(fragment).await.unwrap();
+        assert!(!sock.reader.fill_buf().await.unwrap().is_empty());
+        tokio::select! {
+            biased;
+            result = sock.recv() => panic!("fragment completed a frame: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_recv_preserves_every_header_and_body_boundary() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        for byte in b"DATAGRAM RECEIVED DESTINATION=first SIZE=5\r\nA\n\0B" {
+            interrupt(&mut sock, &mut bridge, &[*byte]).await;
+        }
+        bridge
+            .write_all(b"\xffDATAGRAM RECEIVED DESTINATION=next SIZE=2\nok")
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+
+        // Bootstrap and the long-lived service share the same transport.
+        let mut kad = SamKadSocket::Tcp(sock);
+        let first = kad.recv().await.unwrap();
+        assert_eq!(first.from_destination, "first");
+        assert_eq!(first.payload, b"A\n\0B\xff");
+        let next = kad.recv().await.unwrap();
+        assert_eq!(next.from_destination, "next");
+        assert_eq!(next.payload, b"ok");
+        assert!(matches!(kad.recv().await, Err(SamError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_recv_resumes_a_partial_binary_payload() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        interrupt(
+            &mut sock,
+            &mut bridge,
+            b"DATAGRAM RECEIVED DESTINATION=peer SIZE=4\nab",
+        )
+        .await;
+        bridge.write_all(b"cd").await.unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(sock.recv().await.unwrap().payload, b"abcd");
+    }
+
+    #[tokio::test]
+    async fn cancelled_discard_stops_at_the_next_header() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        let header = format!(
+            "DATAGRAM RECEIVED DESTINATION=large SIZE={}\n",
+            MAX_DGRAM_TCP_SIZE + 1
+        );
+        interrupt(&mut sock, &mut bridge, header.as_bytes()).await;
+        for chunk in vec![0xff; MAX_DGRAM_TCP_SIZE].chunks(4096) {
+            interrupt(&mut sock, &mut bridge, chunk).await;
+        }
+        bridge
+            .write_all(b"\xffDATAGRAM RECEIVED DESTINATION=empty SIZE=0\n")
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        let frame = sock.recv().await.unwrap();
+        assert_eq!(frame.from_destination, "empty");
+        assert!(frame.payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_header_keeps_its_size_limit_without_a_newline() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        interrupt(&mut sock, &mut bridge, &vec![b'x'; MAX_SAM_LINE_LEN]).await;
+        bridge.write_all(b"x").await.unwrap();
+        let result = timeout(Duration::from_secs(2), sock.recv()).await.unwrap();
+        assert!(matches!(result, Err(SamError::FramingDesync { .. })));
+    }
+
+    #[tokio::test]
+    async fn invalid_size_and_truncated_payload_never_yield_a_datagram() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        bridge.write_all(b"DATAGRAM RECEIVED DESTINATION=x SIZE=bad\nDATAGRAM RECEIVED DESTINATION=y SIZE=0\n").await.unwrap();
+        bridge.shutdown().await.unwrap();
+        assert!(matches!(
+            sock.recv().await,
+            Err(SamError::FramingDesync { .. })
+        ));
+
+        let (mut sock, mut bridge) = loopback_pair().await;
+        bridge
+            .write_all(b"DATAGRAM RECEIVED DESTINATION=x SIZE=3\nab")
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert!(matches!(sock.recv().await, Err(SamError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn pending_pong_finishes_before_outbound_traffic_and_read_resumes() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        sock.hello_done = true;
+        sock.session_id = "test".into();
+        interrupt(
+            &mut sock,
+            &mut bridge,
+            b"PING one\nDATAGRAM RECEIVED DESTINATION=first SIZE=2\na",
+        )
+        .await;
+        // Simulate a cancelled write after the first bytes of another PONG.
+        let mut pong = std::io::Cursor::new(b"PONG two\n".to_vec());
+        pong.set_position(2);
+        sock.pending_pong = Some(pong);
+        sock.send_to("target", b"hi").await.unwrap();
+        let expected = b"PONG one\nNG two\nDATAGRAM SEND DESTINATION=target SIZE=2\nhi";
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(2), bridge.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+        bridge.write_all(b"b").await.unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(sock.recv().await.unwrap().payload, b"ab");
+    }
+
+    #[tokio::test]
+    async fn control_reader_consumes_unsolicited_binary_body_before_reply() {
+        let (mut sock, mut bridge) = loopback_pair().await;
+        bridge.write_all(b"DATAGRAM RECEIVED DESTINATION=x SIZE=3\n\xff\nxHELLO REPLY RESULT=OK VERSION=3.2\n").await.unwrap();
+        bridge.shutdown().await.unwrap();
+        assert!(sock.hello("3.1", "3.2").await.unwrap().is_ok());
+    }
 
     #[test]
     fn ping_without_payload_maps_to_plain_pong() {
@@ -462,9 +571,19 @@ mod tests {
         assert_eq!(build_pong_line_for_ping("SESSION STATUS RESULT=OK"), None);
     }
 
+    #[tokio::test]
+    async fn tcp_repliable_datagram_boundary() {
+        let (mut sock, _bridge) = loopback_pair().await;
+        sock.hello_done = true;
+        sock.session_id = "test".into();
+        sock.send_to("peer", &vec![1; 31_744]).await.unwrap();
+        let err = sock.send_to("peer", &vec![1; 31_745]).await.unwrap_err();
+        assert!(matches!(err, SamError::Protocol { .. }));
+    }
+
     #[test]
     fn rejects_oversized_outbound_payload() {
-        let err = ensure_datagram_payload_size((64 * 1024) + 1).unwrap_err();
+        let err = ensure_outbound_payload_size((64 * 1024) + 1).unwrap_err();
         assert!(matches!(err, SamError::Protocol { .. }));
     }
 }

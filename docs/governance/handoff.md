@@ -5,6 +5,41 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — KAD corrections for iMule 2.3.1.5 and 2.3.3.4 on `feature/transfer-integrity-sam`.
+  - Supersede the TCP budget below with 10,240 bytes including encryption. Retain 8,192 for forwarding. Send whole records across bounded pages and count only successful sends.
+  - Match one logical search, accept distinct rows for up to 15 seconds after the first page within the original deadline and cap packets, bytes and rows. Empty first replies close the request.
+  - Use KAD version 8, advertise the stream destination in bootstrap replies, check ACK identity and key against the pending challenge and return verified ordinary referrals.
+  - A coverage runner consumed the 200 ms download retry window during I/O. Use Tokio time for cooldowns and advance a paused clock in the two regression tests. Both passed 50 consecutive runs. Retry durations are unchanged.
+  - Formatting, Clippy with warnings denied, 258 Rust tests and offline KAD smoke passed. The 12+1 source comparison uses loopback fixtures. Live I2P timing and cross-client trials remain open.
+
+- 2026-12-16 — KAD reply budgets and lookup tracking on `feature/transfer-integrity-sam`.
+  - Limit outgoing repliable datagrams to 31,744 bytes. Reserve KAD and obfuscation headers within 11,000 bytes for TCP or 8,192 bytes for UDP forwarding. The local macOS UDP limit was 9,216 bytes including the forwarding header.
+  - Page source and keyword results by encoded size, limit contact replies and count only sent source records. The next offset is the previous offset plus the encoded record count.
+  - Decode replies before consuming peer, request family and target matches. Serialize overlapping searches for the same peer and key because empty replies carry no search type.
+  - Start the timeout on activation and apply alpha to outstanding peers. Replies and expiry release slots. A rate-limited send can retry while transport errors propagate.
+  - Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 252 tests and the offline KAD smoke test. Reversed, malformed, duplicate and stale replies were exercised on loopback.
+  - Next, confirm pagination and delivery with live I2P peers. Without a wire request nonce, a delayed identical reply can still be indistinguishable from a later retry.
+
+- 2026-12-16 — SAM TCP datagram cancellation and KAD routing consistency on `feature/transfer-integrity-sam`.
+  - Retain partial headers, binary payloads, oversized-frame discard counts and pending PONG writes on the socket. Control replies now share the same frame reader. A missing or invalid datagram size triggers the existing reconnect path.
+  - Resolve ID and destination conflicts before changing either routing index. Report refused claims separately and keep prior keys and health out of accepted moves. A refused HELLO leaves the owner's metadata unchanged.
+  - Use routing ownership checks when combining bootstrap discoveries and saved contacts. Keep current routes first and fill unused snapshot capacity with unrelated seeds.
+  - Four regressions reproduced before the fixes. Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 240 tests from a clean build and the offline KAD smoke test. SAM tests used loopback sockets.
+  - Next, check bootstrap-to-service handoff and restarts with a live SAM bridge. Review lookup response correlation separately.
+
+- 2026-12-15 — Pinned the UI smoke job to Ubuntu 24.04 on `feature/transfer-integrity-sam`.
+  - Both the base and transfer commits failed during Chromium installation on Ubuntu 26.04 with Playwright 1.58.2. Keep all smoke checks enabled. Revisit the runner pin when upgrading Playwright.
+  - Rust quality passed in CI. The local fixture generator matched independent OpenSSL calculations for ten file lengths. Check the next branch run for UI and release builds.
+
+- 2026-12-15 — Transfer integrity and SAM stream acceptance on `feature/transfer-integrity-sam`.
+  - Reject oversized upload ranges before file access. Close the stream when content is unavailable. Real zero-filled files still transfer.
+  - Check the peer, exact range and active lease before writing. Keep the lease on write failure and count in-flight bytes separately.
+  - Verify size and eD2k ID before publishing or recording downloads, including interrupted renames and cross-device copies. Keep failed partials in the error state for inspection.
+  - Sharing, downloads and fixtures now use 9,728,000-byte eD2k parts. The old share cache rebuilds automatically. Regenerate multipart fixtures and requeue downloads that used the old flat MD4 ID.
+  - Read the SAM peer line after STREAM STATUS and preserve buffered transfer data. Apply the setup timeout before waiting for a peer.
+  - Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 227 tests across all targets and features, and the offline KAD smoke test.
+  - Next, check interoperability with a live SAM bridge and aMule. Follow up on cancellation during TCP datagram reads and KAD endpoint updates.
+
 - 2026-04-01: Added debug endpoint second-factor enforcement for implemented `/api/v1/debug/*` routes.
   - startup now creates/loads `data/debug.token` alongside `data/api.token`
   - `/api/v1/debug/*` now requires both bearer auth and `X-Debug-Token`

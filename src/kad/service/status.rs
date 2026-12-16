@@ -20,7 +20,11 @@ pub(super) fn build_status_impl(svc: &mut KadService, started: Instant) -> KadSe
         .map(|deadline| now.saturating_duration_since(*deadline).as_millis() as u64)
         .max()
         .unwrap_or(0);
-    let tracked_out_requests = svc.tracked_out_requests.len();
+    let tracked_out_requests = svc
+        .tracked_out_requests
+        .iter()
+        .filter(|t| t.search.is_none())
+        .count();
     let keyword_keywords_tracked = svc.keyword_hits_by_keyword.len();
     let keyword_hits_total = svc.keyword_hits_total;
     let store_keyword_keywords = svc.keyword_store_by_keyword.len();

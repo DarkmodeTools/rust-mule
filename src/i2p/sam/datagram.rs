@@ -4,7 +4,9 @@ use std::net::{IpAddr, SocketAddr};
 use tokio::net::UdpSocket;
 
 type Result<T> = std::result::Result<T, SamError>;
-const MAX_FORWARDED_DGRAM_SIZE: usize = 64 * 1024;
+// SAM v3 repliable datagrams. The local forwarding header is separate.
+// https://i2p.net/en/docs/api/samv3/#sending-repliable-or-raw-datagrams
+pub(crate) const MAX_REPLIABLE_DATAGRAM_SIZE: usize = 31_744;
 
 /// A SAM repliable datagram session (STYLE=DATAGRAM) with UDP forwarding enabled.
 ///
@@ -223,10 +225,10 @@ fn parse_forwarded_repliable(buf: &[u8]) -> Result<SamDatagramRecv> {
     })
 }
 
-fn ensure_outbound_payload_size(payload_len: usize) -> Result<()> {
-    if payload_len > MAX_FORWARDED_DGRAM_SIZE {
+pub(super) fn ensure_outbound_payload_size(payload_len: usize) -> Result<()> {
+    if !(1..=MAX_REPLIABLE_DATAGRAM_SIZE).contains(&payload_len) {
         return Err(SamError::protocol(format!(
-            "datagram payload too large: {payload_len} > {MAX_FORWARDED_DGRAM_SIZE}"
+            "repliable datagram size {payload_len} outside 1..={MAX_REPLIABLE_DATAGRAM_SIZE}"
         )));
     }
     Ok(())
@@ -267,8 +269,38 @@ mod tests {
         assert!(line.contains("outbound.quantity=2"));
     }
 
+    #[tokio::test]
+    async fn udp_repliable_datagram_boundary() {
+        let local = Ipv4Addr::LOCALHOST.into();
+        let bridge = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let sock = SamDatagramSocket::bind_for_forwarding(
+            "test",
+            local,
+            bridge.local_addr().unwrap().port(),
+            local,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(ensure_outbound_payload_size(31_744).is_ok());
+        let peer = crate::i2p::b64::encode(&[1; 387]);
+        sock.send_to(
+            &peer,
+            &vec![1; crate::i2p::sam::SamKadSocket::UDP_REPLY_BYTES],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let err = sock
+            .send_to("peer", &vec![1; 31_745], Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SamError::Protocol { .. }));
+    }
+
     #[test]
     fn rejects_oversized_outbound_payload() {
+        assert!(ensure_outbound_payload_size(0).is_err());
         let err = ensure_outbound_payload_size((64 * 1024) + 1).unwrap_err();
         assert!(matches!(err, SamError::Protocol { .. }));
     }

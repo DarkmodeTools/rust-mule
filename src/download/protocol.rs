@@ -95,6 +95,34 @@ impl std::error::Error for ProtocolError {}
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
+/// Validate the wire range before allocating or reading a block.
+fn block_len(start: u64, end_exclusive: u64) -> Result<usize> {
+    if end_exclusive <= start {
+        return Err(ProtocolError::InvalidRange {
+            start,
+            end_exclusive,
+        });
+    }
+    let actual = end_exclusive - start;
+    if actual > MAX_BLOCK_LEN {
+        return Err(ProtocolError::BlockTooLarge {
+            limit: MAX_BLOCK_LEN,
+            actual,
+        });
+    }
+    // MAX_BLOCK_LEN is derived from a usize.
+    Ok(actual as usize)
+}
+
+pub(crate) fn checked_block_range(start: u64, end: u64) -> Result<(u64, usize)> {
+    let end_exclusive = end.checked_add(1).ok_or(ProtocolError::InvalidRange {
+        start,
+        end_exclusive: 0,
+    })?;
+    let len = block_len(start, end_exclusive)?;
+    Ok((end_exclusive, len))
+}
+
 pub fn encode_requestparts_payload(
     file_hash: Ed2kFileHash,
     blocks: &[BlockRange],
@@ -109,7 +137,10 @@ pub fn encode_requestparts_payload(
         out.extend_from_slice(&start.to_le_bytes());
     }
     for i in 0..3 {
-        let end_exclusive = blocks.get(i).map_or(0, |b| b.end.saturating_add(1));
+        let end_exclusive = match blocks.get(i) {
+            Some(b) => checked_block_range(b.start, b.end)?.0,
+            None => 0,
+        };
         out.extend_from_slice(&end_exclusive.to_le_bytes());
     }
     Ok(out)
@@ -121,27 +152,7 @@ pub fn encode_sendingpart_payload(
     end_exclusive: u64,
     data: &[u8],
 ) -> Result<Vec<u8>> {
-    if end_exclusive <= start {
-        return Err(ProtocolError::InvalidRange {
-            start,
-            end_exclusive,
-        });
-    }
-    let block_len = end_exclusive - start;
-    if block_len > MAX_BLOCK_LEN {
-        return Err(ProtocolError::BlockTooLarge {
-            limit: MAX_BLOCK_LEN,
-            actual: block_len,
-        });
-    }
-    let expected_data_len = block_len as usize;
-    if expected_data_len > MAX_PART_PAYLOAD {
-        return Err(ProtocolError::PayloadTooLarge {
-            kind: "sendingpart",
-            limit: MAX_PART_PAYLOAD,
-            actual: expected_data_len,
-        });
-    }
+    let expected_data_len = block_len(start, end_exclusive)?;
     if data.len() != expected_data_len {
         return Err(ProtocolError::InvalidLength {
             expected: expected_data_len,
@@ -186,12 +197,7 @@ pub fn decode_requestparts_payload(payload: &[u8]) -> Result<RequestPartsPayload
         if start == 0 && end_exclusive == 0 {
             continue;
         }
-        if end_exclusive <= start {
-            return Err(ProtocolError::InvalidRange {
-                start,
-                end_exclusive,
-            });
-        }
+        block_len(start, end_exclusive)?;
         blocks.push(BlockRange {
             start,
             end: end_exclusive - 1,
@@ -212,27 +218,7 @@ pub fn decode_sendingpart_payload(payload: &[u8]) -> Result<SendingPartPayload> 
     file_hash.copy_from_slice(&payload[..16]);
     let start = read_u64_le(payload, 16)?;
     let end_exclusive = read_u64_le(payload, 24)?;
-    if end_exclusive <= start {
-        return Err(ProtocolError::InvalidRange {
-            start,
-            end_exclusive,
-        });
-    }
-    let block_len = end_exclusive - start;
-    if block_len > MAX_BLOCK_LEN {
-        return Err(ProtocolError::BlockTooLarge {
-            limit: MAX_BLOCK_LEN,
-            actual: block_len,
-        });
-    }
-    let expected_data_len = block_len as usize;
-    if expected_data_len > MAX_PART_PAYLOAD {
-        return Err(ProtocolError::PayloadTooLarge {
-            kind: "sendingpart",
-            limit: MAX_PART_PAYLOAD,
-            actual: expected_data_len,
-        });
-    }
+    let expected_data_len = block_len(start, end_exclusive)?;
     let actual_data_len = payload.len() - 32;
     if actual_data_len > MAX_PART_PAYLOAD {
         return Err(ProtocolError::PayloadTooLarge {
@@ -320,6 +306,28 @@ fn read_u32_le(payload: &[u8], offset: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requestparts_limits_apply_to_every_range_before_reading() {
+        let mut payload = [0u8; 64];
+        for len in [MAX_BLOCK_LEN - 1, MAX_BLOCK_LEN] {
+            payload[40..48].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(
+                decode_requestparts_payload(&payload).unwrap().blocks[0].end,
+                len - 1
+            );
+        }
+        payload[56..64].copy_from_slice(&(MAX_BLOCK_LEN + 1).to_le_bytes());
+        assert!(matches!(
+            decode_requestparts_payload(&payload),
+            Err(ProtocolError::BlockTooLarge { .. })
+        ));
+        let overflow = BlockRange {
+            start: 1,
+            end: u64::MAX,
+        };
+        assert!(encode_requestparts_payload([0; 16], &[overflow]).is_err());
+    }
 
     #[test]
     fn requestparts_roundtrip() {

@@ -27,6 +27,8 @@ macro_rules! crypto_bail {
 
 // From iMule `EncryptedDatagramSocket.cpp`.
 const CRYPT_HEADER_WITHOUTPADDING: usize = 8;
+// Both outgoing formats use zero padding and two four-byte verify keys.
+pub(super) const OUTBOUND_OVERHEAD: usize = CRYPT_HEADER_WITHOUTPADDING + 8;
 const MAGICVALUE_UDP_SYNC_CLIENT: u32 = 0x395F2EC1;
 
 // From iMule `protocol/Protocols.h`. These are disallowed values for the first byte of an
@@ -70,7 +72,7 @@ pub fn encrypt_kad_packet(
     let mut rc4 = Rc4::new(&key);
 
     let pad_len: u8 = 0;
-    let crypt_header_len = CRYPT_HEADER_WITHOUTPADDING + (pad_len as usize) + 8;
+    let crypt_header_len = OUTBOUND_OVERHEAD + usize::from(pad_len);
     let mut out = vec![0u8; crypt_header_len + plain.len()];
 
     // First byte: "semi random not protocol marker".
@@ -126,7 +128,7 @@ pub fn encrypt_kad_packet_with_receiver_key(
     let mut rc4 = Rc4::new(&key);
 
     let pad_len: u8 = 0;
-    let crypt_header_len = CRYPT_HEADER_WITHOUTPADDING + (pad_len as usize) + 8;
+    let crypt_header_len = OUTBOUND_OVERHEAD + usize::from(pad_len);
     let mut out = vec![0u8; crypt_header_len + plain.len()];
 
     out[0] = choose_semi_random_marker(true /* kad_recv_key_used */)?;

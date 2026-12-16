@@ -41,6 +41,14 @@ pub enum UpsertOutcome {
     Updated,
     IgnoredZeroId,
     IgnoredSelf,
+    /// A protected ID, key, version or destination prevented this claim.
+    IgnoredConflict,
+}
+
+impl UpsertOutcome {
+    pub(crate) fn accepted(self) -> bool {
+        matches!(self, Self::Inserted | Self::Updated)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,17 @@ impl RoutingTable {
             bucket_activity: vec![None; BUCKET_COUNT],
             bucket_last_refresh: vec![None; BUCKET_COUNT],
         }
+    }
+
+    /// Apply the same ID and destination ownership rules to persisted
+    /// contacts and bootstrap discoveries as to live routing updates.
+    pub(crate) fn from_nodes(my_id: KadId, nodes: impl IntoIterator<Item = ImuleNode>) -> Self {
+        let mut routing = Self::new(my_id);
+        let now = Instant::now();
+        for node in nodes {
+            routing.upsert(node, now);
+        }
+        routing
     }
 
     pub fn len(&self) -> usize {
@@ -150,96 +169,77 @@ impl RoutingTable {
         }
 
         let dest_b64 = node.udp_dest_b64();
-        let mut legacy_refresh_only = false;
-        if let Some(old) = self.by_id.get(&id) {
-            if old.node.verified && old.dest_b64 != dest_b64 {
-                // Don't allow verified nodes to change destinations.
-                return UpsertOutcome::Updated;
-            }
-            if old.dest_b64 != dest_b64 && node.kad_version < old.node.kad_version {
-                // Don't let lower Kad versions overwrite newer endpoints.
-                return UpsertOutcome::Updated;
+        // Decide ownership before changing either index. In particular a
+        // refused move must leave the claimant's old reverse entry intact.
+        let displaced = self
+            .by_dest
+            .get(&dest_b64)
+            .copied()
+            .filter(|owner| *owner != id);
+        if let Some(owner) = displaced.and_then(|owner| self.by_id.get(&owner))
+            && (owner.node.verified
+                || (!node.verified && owner.node.kad_version >= node.kad_version))
+        {
+            return UpsertOutcome::IgnoredConflict;
+        }
+
+        if let Some(old) = self.by_id.get_mut(&id) {
+            let moving = old.dest_b64 != dest_b64;
+            let legacy = (1..6).contains(&old.node.kad_version) && old.received_hello;
+            if moving && (old.node.verified || node.kad_version < old.node.kad_version) {
+                return UpsertOutcome::IgnoredConflict;
             }
             if old.node.udp_key != 0 && node.udp_key != 0 && old.node.udp_key != node.udp_key {
-                // Prevent updates with mismatched sender keys (anti-hijack).
-                return UpsertOutcome::Updated;
+                return UpsertOutcome::IgnoredConflict;
             }
-            if (1..6).contains(&old.node.kad_version) && old.received_hello {
-                // Legacy Kad2 contacts are only allowed to refresh their timers once we've
-                // seen a HELLO packet (avoid hijacks).
-                if old.dest_b64 != dest_b64 || old.node.kad_version != node.kad_version {
-                    return UpsertOutcome::Updated;
+            if legacy && (moving || old.node.kad_version != node.kad_version) {
+                return UpsertOutcome::IgnoredConflict;
+            }
+
+            if !moving {
+                // A legacy contact that completed HELLO can only refresh timers.
+                if !legacy {
+                    old.node.kad_version = old.node.kad_version.max(node.kad_version);
+                    old.node.verified |= node.verified;
+                    if node.udp_key != 0 && old.node.udp_key == 0 {
+                        old.node.udp_key = node.udp_key;
+                        old.node.udp_key_ip = node.udp_key_ip;
+                    }
                 }
-                legacy_refresh_only = true;
-            }
-            if old.dest_b64 != dest_b64 {
-                self.by_dest.remove(&old.dest_b64);
+                old.last_seen = now;
+                old.failures = 0;
+                self.touch_bucket_by_id(id, now);
+                return UpsertOutcome::Updated;
             }
         }
 
-        if let Some(existing_id) = self.by_dest.get(&dest_b64).copied()
-            && existing_id != id
-        {
-            let keep_existing = self.by_id.get(&existing_id).is_some_and(|existing| {
-                existing.node.verified
-                    || (!node.verified && existing.node.kad_version >= node.kad_version)
-            });
-            if keep_existing {
-                return UpsertOutcome::Updated;
-            }
-            self.by_id.remove(&existing_id);
+        // Fresh IDs and accepted moves both start with only the new
+        // endpoint's credentials. Never transfer health or HELLO state.
+        let state = NodeState {
+            node,
+            dest_b64: dest_b64.clone(),
+            last_seen: now,
+            peer_agent: None,
+            last_inbound: None,
+            last_queried: None,
+            last_bootstrap: None,
+            last_hello: None,
+            received_hello: false,
+            needs_hello: true,
+            failures: 0,
+        };
+        if let Some(owner) = displaced {
+            self.by_id.remove(&owner);
         }
-        self.by_dest.insert(dest_b64.clone(), id);
-
-        let mut inserted = false;
-        self.by_id
-            .entry(id)
-            .and_modify(|st| {
-                if !legacy_refresh_only {
-                    // Prefer newer/verified entries and keep UDP keys once learned.
-                    if node.kad_version > st.node.kad_version {
-                        st.node.kad_version = node.kad_version;
-                    }
-                    if node.udp_key != 0 && st.node.udp_key != node.udp_key {
-                        // UDP keys are bound to the sender/receiver tuple. If we learn a new one,
-                        // update it eagerly.
-                        st.node.udp_key = node.udp_key;
-                        st.node.udp_key_ip = node.udp_key_ip;
-                    }
-                    if st.node.udp_key == 0 && node.udp_key != 0 {
-                        st.node.udp_key = node.udp_key;
-                        st.node.udp_key_ip = node.udp_key_ip;
-                    }
-                    if node.verified {
-                        st.node.verified = true;
-                    }
-                }
-                st.last_seen = now;
-                st.failures = 0;
-            })
-            .or_insert_with(|| {
-                inserted = true;
-                NodeState {
-                    node,
-                    dest_b64,
-                    last_seen: now,
-                    peer_agent: None,
-                    last_inbound: None,
-                    last_queried: None,
-                    last_bootstrap: None,
-                    last_hello: None,
-                    received_hello: false,
-                    needs_hello: true,
-                    failures: 0,
-                }
-            });
-
-        self.touch_bucket_by_id(id, now);
-        if inserted {
-            UpsertOutcome::Inserted
-        } else {
+        let outcome = if let Some(old) = self.by_id.insert(id, state) {
+            self.by_dest.remove(&old.dest_b64);
             UpsertOutcome::Updated
-        }
+        } else {
+            UpsertOutcome::Inserted
+        };
+        self.by_dest.insert(dest_b64, id);
+        self.touch_bucket_by_id(id, now);
+        outcome
     }
 
     pub fn mark_seen_by_dest(&mut self, dest_b64: &str, now: Instant) {
@@ -317,9 +317,29 @@ impl RoutingTable {
     }
 
     pub fn closest_to(&self, target: KadId, max: usize, exclude_dest_hash: u32) -> Vec<ImuleNode> {
+        self.closest_eligible(target, max, exclude_dest_hash, false)
+    }
+
+    pub(crate) fn closest_verified_to(
+        &self,
+        target: KadId,
+        max: usize,
+        exclude_dest_hash: u32,
+    ) -> Vec<ImuleNode> {
+        self.closest_eligible(target, max, exclude_dest_hash, true)
+    }
+
+    fn closest_eligible(
+        &self,
+        target: KadId,
+        max: usize,
+        exclude_dest_hash: u32,
+        verified_only: bool,
+    ) -> Vec<ImuleNode> {
         let mut out: Vec<ImuleNode> = self
             .by_id
             .values()
+            .filter(|st| !verified_only || st.node.verified)
             .map(|st| st.node.clone())
             .filter(|n| n.kad_version != 0)
             .filter(|n| n.udp_dest_hash_code() != exclude_dest_hash)
@@ -414,6 +434,26 @@ impl RoutingTable {
             .take(max)
             .map(|st| st.node.clone())
             .collect()
+    }
+
+    /// Fill remaining space with older seeds. An obsolete destination for
+    /// a current ID, or a previous owner of a current destination, must not
+    /// be able to undo a move when nodes.dat is reloaded.
+    pub(crate) fn snapshot_with_seeds(
+        &self,
+        seeds: impl IntoIterator<Item = ImuleNode>,
+        max: usize,
+    ) -> Vec<ImuleNode> {
+        let mut nodes = self.snapshot_nodes(max);
+        if nodes.len() < max {
+            let unused = seeds.into_iter().filter(|seed| {
+                !self.contains_id(KadId(seed.client_id))
+                    && !self.by_dest.contains_key(&seed.udp_dest_b64())
+            });
+            let fallback = Self::from_nodes(self.my_id, unused);
+            nodes.extend(fallback.snapshot_nodes(max - nodes.len()));
+        }
+        nodes
     }
 
     pub fn snapshot_states(&self) -> Vec<NodeState> {
@@ -927,6 +967,134 @@ mod tests {
         assert!(!rt.contains_id(KadId(test_node(4, true).client_id)));
     }
 
+    fn assert_consistent(rt: &RoutingTable) {
+        assert_eq!(rt.by_id.len(), rt.by_dest.len());
+        for (id, st) in &rt.by_id {
+            assert_eq!(st.node.client_id, id.0);
+            assert_eq!(st.dest_b64, st.node.udp_dest_b64());
+            assert_eq!(rt.id_for_dest(&st.dest_b64), Some(*id));
+        }
+    }
+
+    #[test]
+    fn endpoint_move_updates_both_indexes_and_resets_peer_state() {
+        let mut rt = RoutingTable::new(KadId([0; 16]));
+        let now = Instant::now();
+        let mut node = test_node(1, false);
+        let original = node.udp_dest_b64();
+        let id = KadId(node.client_id);
+        rt.upsert(node.clone(), now);
+        rt.update_sender_keys_by_dest(&original, now, 42, 99, false);
+        rt.mark_received_hello_by_dest(&original, now);
+        rt.mark_queried_by_dest(&original, now);
+        rt.mark_bootstrap_sent_by_dest(&original, now);
+        rt.mark_hello_sent_by_dest(&original, now);
+        rt.mark_failure_by_dest(&original);
+        rt.get_mut_by_dest(&original).unwrap().peer_agent = Some("previous".into());
+
+        node.udp_dest = [33; 387];
+        let new_dest = node.udp_dest_b64();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(rt.upsert(node, later), UpsertOutcome::Updated);
+        assert_consistent(&rt);
+        assert_eq!(rt.id_for_dest(&original), None);
+        assert_eq!(rt.id_for_dest(&new_dest), Some(id));
+        let st = rt.get_by_id(id).unwrap();
+        assert_eq!((st.node.udp_key, st.node.udp_key_ip), (0, 0));
+        assert_eq!(st.last_seen, later);
+        assert_eq!(st.failures, 0);
+        assert!(st.peer_agent.is_none() && st.last_inbound.is_none());
+        assert!(st.last_queried.is_none() && st.last_bootstrap.is_none());
+        assert!(st.last_hello.is_none() && !st.received_hello && st.needs_hello);
+
+        let bytes = crate::nodes::imule::encode_nodes_dat_v2(&rt.snapshot_nodes(10)).unwrap();
+        let mut reloaded = RoutingTable::new(rt.my_id());
+        for n in crate::nodes::imule::parse_nodes_dat(&bytes).unwrap() {
+            reloaded.upsert(n, later);
+        }
+        assert_consistent(&reloaded);
+        assert_eq!(reloaded.id_for_dest(&new_dest), Some(id));
+        rt.mark_failure_by_dest(&new_dest);
+        assert_eq!(rt.evict(later, 1, Duration::ZERO), 1);
+        assert_consistent(&rt);
+    }
+
+    #[test]
+    fn endpoint_move_refusal_preserves_the_previous_mapping() {
+        let mut rt = RoutingTable::new(KadId([0; 16]));
+        let now = Instant::now();
+        let mut node = test_node(1, false);
+        let original = node.udp_dest_b64();
+        let owner = test_node(2, true);
+        rt.upsert(node.clone(), now);
+        rt.upsert(owner.clone(), now);
+        rt.mark_failure_by_dest(&original);
+        node.udp_dest = owner.udp_dest;
+        assert_eq!(
+            rt.upsert(node, now + Duration::from_secs(10)),
+            UpsertOutcome::IgnoredConflict
+        );
+        assert_consistent(&rt);
+        let st = rt.get_by_dest(&original).unwrap();
+        assert_eq!(st.last_seen, now);
+        assert_eq!(st.failures, 1);
+        assert_eq!(
+            rt.id_for_dest(&owner.udp_dest_b64()),
+            Some(KadId(owner.client_id))
+        );
+    }
+
+    #[test]
+    fn protected_routes_reject_moves_without_displacing_the_target() {
+        let now = Instant::now();
+        // A movable target must remain in place when the claimant itself
+        // fails verification, version, key, or legacy HELLO checks.
+        for (verified, old_version, next_version, next_key) in [
+            (true, 8, 8, 42),
+            (false, 8, 7, 42),
+            (false, 8, 8, 77),
+            (false, 5, 5, 42),
+        ] {
+            let mut old = test_node(1, verified);
+            old.kad_version = old_version;
+            old.udp_key = 42;
+            let mut target = test_node(2, false);
+            target.kad_version = 3;
+            let mut rt = RoutingTable::from_nodes(KadId([0; 16]), [old.clone(), target.clone()]);
+            rt.mark_received_hello_by_dest(&old.udp_dest_b64(), now);
+            let mut claim = old.clone();
+            claim.udp_dest = target.udp_dest;
+            claim.kad_version = next_version;
+            claim.udp_key = next_key;
+            assert_eq!(rt.upsert(claim, now), UpsertOutcome::IgnoredConflict);
+            assert_consistent(&rt);
+            for node in [old, target] {
+                assert_eq!(
+                    rt.id_for_dest(&node.udp_dest_b64()),
+                    Some(KadId(node.client_id))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_moves_and_capacity_eviction_preserve_unique_ownership() {
+        let now = Instant::now();
+        let mut rt = RoutingTable::new(KadId([0; 16]));
+        for round in 0..32u8 {
+            let mut node = test_node(1 + round % 6, false);
+            node.udp_dest[0] = 1 + round % 5;
+            node.kad_version = 6 + round;
+            assert!(rt.upsert(node, now).accepted());
+            assert_consistent(&rt);
+            rt.enforce_capacity(4, now);
+            assert_consistent(&rt);
+        }
+        rt.enforce_capacity(0, now);
+        assert_consistent(&rt);
+        assert!(rt.is_empty());
+    }
+
     #[test]
     fn upsert_keeps_one_entry_per_destination() {
         let my = KadId([0u8; 16]);
@@ -963,7 +1131,7 @@ mod tests {
         let dest = verified.udp_dest_b64();
 
         assert_eq!(rt.upsert(verified, now), UpsertOutcome::Inserted);
-        assert_eq!(rt.upsert(unverified, now), UpsertOutcome::Updated);
+        assert_eq!(rt.upsert(unverified, now), UpsertOutcome::IgnoredConflict);
 
         assert_eq!(rt.len(), 1);
         assert_eq!(

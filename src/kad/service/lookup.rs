@@ -178,15 +178,25 @@ pub(super) async fn tick_lookups_impl(
 ) -> Result<()> {
     let now = Instant::now();
 
+    cleanup_tracked_out_requests(svc, now);
     if svc.active_lookup.is_none()
-        && let Some(next) = svc.lookup_queue.pop_front()
+        && let Some(mut next) = svc.lookup_queue.pop_front()
     {
+        // A queued lookup has not had an opportunity to contact anyone.
+        next.started_at = now;
+        next.last_progress = now;
         svc.active_lookup = Some(next);
     }
 
     let Some(mut task) = svc.active_lookup.take() else {
         return Ok(());
     };
+
+    // A send in the previous tick can have crossed a deadline while
+    // this task was temporarily outside svc.active_lookup. Reconcile with
+    // the authoritative pending set before counting available slots.
+    task.inflight
+        .retain(|dest| svc.pending_reqs.contains_key(&(dest.clone(), task.target)));
 
     if task.known.is_empty() {
         let peers = closest_peers_by_distance(svc, task.target, 64, 2, 0);
@@ -195,12 +205,18 @@ pub(super) async fn tick_lookups_impl(
         }
     }
 
-    let alpha = task.alpha_override.unwrap_or(cfg.alpha.max(1));
+    // Check for a stall before dispatch and let outstanding requests
+    // finish even after the last round. Alpha bounds all in-flight peers.
+    let stalled = now.saturating_duration_since(task.last_progress)
+        >= Duration::from_secs(cfg.req_timeout_secs.max(5));
+    let alpha = task.alpha_override.unwrap_or(cfg.alpha).max(1);
+    let slots = alpha.saturating_sub(task.inflight.len());
+    let mut deferred = false;
     let mut sent = 0usize;
     let mut dests = Vec::new();
     let candidates = closest_peers_by_distance(svc, task.target, 64, 2, 0);
     for p in candidates {
-        if sent >= alpha {
+        if stalled || task.iteration >= 8 || sent >= slots {
             break;
         }
         let dest = p.udp_dest_b64();
@@ -208,15 +224,19 @@ pub(super) async fn tick_lookups_impl(
             continue;
         }
         let requested_contacts = cfg.req_contacts.clamp(1, 31);
-        if send_kad2_req(svc, sock, crypto, cfg, requested_contacts, task.target, &p)
-            .await
-            .unwrap_or(false)
-        {
-            task.queried.insert(dest.clone());
-            task.inflight.insert(dest.clone());
-            task.known.entry(KadId(p.client_id)).or_insert(p);
-            dests.push(crate::i2p::b64::short(&dest).to_string());
-            sent += 1;
+        match send_kad2_req(svc, sock, crypto, cfg, requested_contacts, task.target, &p).await {
+            Ok(true) => {
+                task.queried.insert(dest.clone());
+                task.inflight.insert(dest.clone());
+                task.known.entry(KadId(p.client_id)).or_insert(p);
+                dests.push(crate::i2p::b64::short(&dest).to_string());
+                sent += 1;
+            }
+            Ok(false) => deferred = true,
+            Err(err) => {
+                svc.active_lookup = Some(task);
+                return Err(err);
+            }
         }
     }
 
@@ -249,10 +269,8 @@ pub(super) async fn tick_lookups_impl(
         }
     }
 
-    let stalled =
-        now.saturating_duration_since(task.last_progress).as_secs() > cfg.req_timeout_secs;
     let elapsed_secs = now.saturating_duration_since(task.started_at).as_secs();
-    let done = task.iteration >= 8 || (sent == 0 && task.inflight.is_empty()) || stalled;
+    let done = task.inflight.is_empty() && (stalled || task.iteration >= 8 || !deferred);
     if done {
         match task.kind {
             LookupKind::Debug => {
@@ -297,14 +315,11 @@ pub(super) fn handle_lookup_response_impl(
     let Some(task) = svc.active_lookup.as_mut() else {
         return;
     };
-    if task.target != target {
+    if task.target != target || !task.inflight.remove(from_dest) {
         return;
     }
-    task.inflight.remove(from_dest);
-    if inserted > 0 {
-        task.new_nodes = task.new_nodes.saturating_add(inserted);
-        task.last_progress = now;
-    }
+    task.new_nodes = task.new_nodes.saturating_add(inserted);
+    task.last_progress = now;
     for id in contacts {
         if !task.known.contains_key(id)
             && let Some(st) = svc.routing.get_by_id(*id)

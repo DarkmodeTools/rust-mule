@@ -14,9 +14,9 @@ The numbers refer to the findings below. The first group concerns the KAD change
 
 ### Before merging PR #77
 
-- [ ] Limit each complete KAD datagram to 10,240 bytes or the smaller local limit. Test 12 and 13 source records with and without obfuscation (1).
-- [ ] Accept and emit multiple result packets for one query. Recover all 13 distinct sources in the 12+1 example and reject duplicates, unrelated replies and expired responses (2).
-- [ ] Advertise the stream destination in bootstrap replies. Check HELLO version, ACK identity and receiver key together. Exclude unverified contacts from ordinary referrals (3–4).
+- [x] Limit each complete KAD datagram to 10,240 bytes or the smaller local limit. Test 12 and 13 source records with and without obfuscation (1).
+- [x] Accept and emit multiple result packets for one query. Recover all 13 distinct sources in the 12+1 example and reject duplicates, unrelated replies and expired responses (2).
+- [x] Advertise the stream destination in bootstrap replies. Check HELLO version, ACK identity and receiver key together. Exclude unverified contacts from ordinary referrals (3–4).
 - [ ] Run CI and compare the before and after KAD baselines with `scripts/test/kad_phase0_baseline.sh`. Record overdue, matched, unmatched and expired request counts and explain any drift.
 
 ### Protect and resume existing downloads

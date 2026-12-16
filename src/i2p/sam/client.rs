@@ -7,7 +7,7 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     net::TcpStream,
     time::{Duration, timeout},
 };
@@ -371,33 +371,66 @@ impl SamStream {
 
     /// Accept an inbound SAM STREAM socket (new TCP connection to the SAM bridge).
     ///
-    /// On success, SAM may include `DESTINATION=<peer>` in the STATUS line.
+    /// The status acknowledges the listener. The peer arrives on a separate
+    /// line, possibly in the same TCP read as the first binary frame.
     pub async fn accept(
         host: &str,
         port: u16,
         session_name: &str,
     ) -> Result<(Self, Option<String>)> {
-        let (mut reader, mut writer) = connect_split(host, port).await?;
-        hello_on_socket(&mut reader, &mut writer).await?;
-
-        let cmd = SamCommand::new("STREAM ACCEPT")
-            .arg("ID", session_name)
-            .to_line();
-
-        send_line_crlf(&mut writer, &cmd).await?;
-        let line = read_line(&mut reader).await?;
-        let reply = SamReply::parse(&line)?;
-        if reply.verb != "STREAM" {
-            return Err(SamError::BadFrame {
-                what: "unexpected reply verb for STREAM ACCEPT",
-                raw: reply.raw_redacted(),
-            });
-        }
-        reply.require_ok()?;
-
-        let peer = reply.kv.get("DESTINATION").cloned();
-        Ok((Self { reader, writer }, peer))
+        Self::accept_with_timeout(host, port, session_name, Duration::from_secs(120)).await
     }
+
+    pub(crate) async fn accept_with_timeout(
+        host: &str,
+        port: u16,
+        session_name: &str,
+        control_timeout: Duration,
+    ) -> Result<(Self, Option<String>)> {
+        let (mut reader, writer) = timeout(control_timeout, async {
+            let (mut reader, mut writer) = connect_split(host, port).await?;
+            hello_on_socket(&mut reader, &mut writer).await?;
+            let cmd = SamCommand::new("STREAM ACCEPT")
+                .arg("ID", session_name)
+                .arg("SILENT", "false")
+                .to_line();
+            send_line_crlf(&mut writer, &cmd).await?;
+            let reply = SamReply::parse(&read_line(&mut reader).await?)?;
+            if reply.verb != "STREAM" || reply.kind != "STATUS" {
+                return Err(SamError::BadFrame {
+                    what: "expected STREAM STATUS for STREAM ACCEPT",
+                    raw: reply.raw_redacted(),
+                });
+            }
+            reply.require_ok()?;
+            Ok((reader, writer))
+        })
+        .await
+        .map_err(|_| SamError::timeout("set up STREAM ACCEPT", control_timeout))??;
+
+        // Waiting for an incoming peer can legitimately take hours.
+        let line = read_line(&mut reader).await?;
+        let peer = accepted_peer(&line)?;
+        Ok((Self { reader, writer }, Some(peer)))
+    }
+}
+
+fn accepted_peer(line: &str) -> Result<String> {
+    if line.starts_with("STREAM STATUS ") {
+        // The bridge may report a failure after acknowledging the accept.
+        SamReply::parse(line)?.require_ok()?;
+        return Err(SamError::protocol(
+            "unexpected second successful STREAM STATUS",
+        ));
+    }
+    // SAM 3.2+ may append FROM_PORT and TO_PORT to the destination.
+    let dest = line.split_ascii_whitespace().next().unwrap_or_default();
+    let bytes = crate::i2p::b64::decode(dest)
+        .map_err(|_| SamError::protocol("invalid STREAM ACCEPT destination"))?;
+    if bytes.len() < 387 || crate::i2p::b64::encode(&bytes) != dest {
+        return Err(SamError::protocol("invalid STREAM ACCEPT destination"));
+    }
+    Ok(dest.to_owned())
 }
 
 impl AsyncRead for SamStream {
@@ -489,10 +522,14 @@ async fn read_line_capped(
 ) -> Result<String> {
     let mut buf = Vec::new();
     let n = reader
+        .take(MAX_SAM_CONTROL_LINE_LEN as u64 + 1)
         .read_until(b'\n', &mut buf)
         .await
         .map_err(|e| SamError::io("read SAM line", e))?;
     if n == 0 {
+        return Err(SamError::Closed);
+    }
+    if buf.len() <= MAX_SAM_CONTROL_LINE_LEN && !buf.ends_with(b"\n") {
         return Err(SamError::Closed);
     }
     decode_line_bytes(buf, details)
@@ -518,6 +555,68 @@ fn decode_line_bytes(mut bytes: Vec<u8>, details: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_handles_legacy_destination_and_late_status() {
+        let dest = crate::i2p::b64::encode(&[0; 387]);
+        assert_eq!(accepted_peer(&dest).unwrap(), dest);
+        assert!(accepted_peer("").is_err());
+        assert!(accepted_peer("unknown FROM_PORT=0").is_err());
+        assert!(matches!(
+            accepted_peer("STREAM STATUS RESULT=I2P_ERROR"),
+            Err(SamError::ReplyError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn accept_preserves_first_frame_with_coalesced_or_delayed_peer_line() {
+        use crate::download::service::BlockRange;
+        use crate::download::transfer::{TransferPacket, read_packet};
+        use tokio::net::TcpListener;
+        for delayed in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let dest = crate::i2p::b64::encode(&[0; 387]);
+            let packet =
+                TransferPacket::requestparts([1; 16], &[BlockRange { start: 0, end: 4 }]).unwrap();
+            let frame = packet.encode().unwrap();
+            let peer_line = format!("{dest} FROM_PORT=1 TO_PORT=2\n");
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut io = BufReader::new(stream);
+                let mut cmd = String::new();
+                io.read_line(&mut cmd).await.unwrap();
+                assert!(cmd.starts_with("HELLO VERSION"));
+                io.get_mut()
+                    .write_all(b"HELLO REPLY RESULT=OK VERSION=3.2\n")
+                    .await
+                    .unwrap();
+                cmd.clear();
+                io.read_line(&mut cmd).await.unwrap();
+                assert!(cmd.starts_with("STREAM ACCEPT ID=test"));
+                let mut reply = b"STREAM STATUS RESULT=OK\n".to_vec();
+                reply.extend_from_slice(peer_line.as_bytes());
+                reply.extend(frame);
+                if delayed {
+                    io.get_mut().write_all(&reply[..30]).await.unwrap();
+                    tokio::task::yield_now().await;
+                    io.get_mut().write_all(&reply[30..]).await.unwrap();
+                } else {
+                    io.get_mut().write_all(&reply).await.unwrap();
+                }
+            });
+            let (mut stream, peer) = timeout(
+                Duration::from_secs(5),
+                SamStream::accept("127.0.0.1", port, "test"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(peer, Some(dest));
+            assert_eq!(read_packet(&mut stream).await.unwrap(), packet);
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn decode_line_bytes_rejects_oversized_lines() {

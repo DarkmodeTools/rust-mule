@@ -3,7 +3,7 @@ use crate::{
     i2p::sam::{SamClient, SamDatagramSocket, SamDatagramTcp, SamError, SamKadSocket, SamKeys},
     single_instance::SingleInstanceLock,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::{
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -437,30 +437,15 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
     // bootstrap candidates on the next run.
     if nodes_path == preferred_nodes_path && nodes.len() < 50 {
         let original_count = nodes.len();
-        let mut merged = BTreeMap::<String, crate::nodes::imule::ImuleNode>::new();
-        for n in nodes.drain(..) {
-            merged.insert(n.udp_dest_b64(), n);
-        }
-
+        let current = crate::kad::routing::RoutingTable::from_nodes(kad_prefs.kad_id, nodes);
+        let mut seeds = Vec::new();
         for p in [&initseed_path, &fallback_path] {
-            if !p.exists() {
-                continue;
-            }
             if let Ok(extra) = crate::nodes::imule::nodes_dat_contacts(p).await {
-                for n in extra {
-                    merged.entry(n.udp_dest_b64()).or_insert(n);
-                }
+                seeds.extend(extra);
             }
         }
-
-        let mut out_nodes: Vec<_> = merged.into_values().collect();
-        out_nodes.sort_by_key(|n| {
-            (
-                std::cmp::Reverse(n.verified),
-                std::cmp::Reverse(n.kad_version),
-            )
-        });
-        out_nodes.truncate(config.kad.service_max_persist_nodes.max(2000));
+        let out_nodes =
+            current.snapshot_with_seeds(seeds, config.kad.service_max_persist_nodes.max(2000));
 
         if out_nodes.len() >= 50 && out_nodes.len() > original_count {
             tracing::warn!(
@@ -471,10 +456,8 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
             );
             let _ =
                 crate::nodes::imule::persist_nodes_dat_v2(&preferred_nodes_path, &out_nodes).await;
-            nodes = out_nodes;
-        } else {
-            nodes = out_nodes;
         }
+        nodes = out_nodes;
     }
 
     // If we are not using the persisted `data/nodes.dat`, try to refresh over I2P.
@@ -513,43 +496,11 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
     // Merge known nodes + discovered peers, persist once, and optionally continue in a long-lived
     // service loop (crawler + routing table).
     let out_path = resolve_path(&config.general.data_dir, &config.kad.bootstrap_nodes_path);
-    let mut merged = BTreeMap::<String, crate::nodes::imule::ImuleNode>::new();
-
-    for n in nodes.into_iter() {
-        merged.insert(n.udp_dest_b64(), n);
-    }
-
-    for n in outcome.discovered {
-        let k = n.udp_dest_b64();
-        merged
-            .entry(k)
-            .and_modify(|old| {
-                // Prefer newer/verified entries, and keep UDP keys if we learn them.
-                if n.kad_version > old.kad_version {
-                    old.kad_version = n.kad_version;
-                }
-                if n.verified {
-                    old.verified = true;
-                }
-                if old.udp_key == 0 && n.udp_key != 0 {
-                    old.udp_key = n.udp_key;
-                    old.udp_key_ip = n.udp_key_ip;
-                }
-                if old.client_id == [0u8; 16] && n.client_id != [0u8; 16] {
-                    old.client_id = n.client_id;
-                }
-            })
-            .or_insert(n);
-    }
-
-    let mut out_nodes: Vec<crate::nodes::imule::ImuleNode> = merged.into_values().collect();
-    out_nodes.sort_by_key(|n| {
-        (
-            std::cmp::Reverse(n.verified),
-            std::cmp::Reverse(n.kad_version),
-        )
-    });
-    out_nodes.truncate(config.kad.service_max_persist_nodes.max(2000));
+    let out_nodes = crate::kad::routing::RoutingTable::from_nodes(
+        kad_prefs.kad_id,
+        nodes.into_iter().chain(outcome.discovered),
+    )
+    .snapshot_nodes(config.kad.service_max_persist_nodes.max(2000));
     if let Err(err) = crate::nodes::imule::persist_nodes_dat_v2(&out_path, &out_nodes).await {
         tracing::warn!(
             error = %err,
@@ -971,10 +922,11 @@ async fn run_transfer_accept_loop(
             };
             permit
         };
-        match crate::i2p::sam::SamStream::accept(
+        match crate::i2p::sam::SamStream::accept_with_timeout(
             &config.sam_host,
             config.sam_port,
             &config.session_id,
+            config.control_timeout,
         )
         .await
         {
@@ -1032,12 +984,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     const UPLOAD_ACTIVITY_TTL: Duration = Duration::from_secs(15);
-    const TRANSFER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(30);
     let peer_label = peer_dest.unwrap_or("unknown");
 
     loop {
         let packet = match tokio::time::timeout(
-            TRANSFER_READ_TIMEOUT,
+            TRANSFER_IO_TIMEOUT,
             crate::download::transfer::read_packet(stream),
         )
         .await
@@ -1067,7 +1019,7 @@ where
         for block in request.blocks {
             let payload = upload_service
                 .build_sending_part_payload(&request.file_hash, block.start, block.end)
-                .await;
+                .await?;
             upload_service.note_sending(
                 &hash_hex,
                 peer_label,
@@ -1083,9 +1035,13 @@ where
                 payload.payload,
             )
             .map_err(|err| AppError::InvalidState(err.to_string()))?;
-            crate::download::transfer::write_packet(stream, &response)
-                .await
-                .map_err(|err| AppError::InvalidState(err.to_string()))?;
+            tokio::time::timeout(
+                TRANSFER_IO_TIMEOUT,
+                crate::download::transfer::write_packet(stream, &response),
+            )
+            .await
+            .map_err(|_| AppError::InvalidState("upload write timed out".into()))?
+            .map_err(|err| AppError::InvalidState(err.to_string()))?;
             upload_service.note_terminal(
                 &hash_hex,
                 peer_label,
@@ -1653,16 +1609,71 @@ async fn ensure_nodes_seed_files(initseed: &Path, fallback: &Path) {
 #[cfg(test)]
 mod tests {
     use super::handle_transfer_io;
-    use crate::download::protocol;
     use crate::download::service::BlockRange;
-    use crate::download::transfer::{PROTOCOL_EDONKEY, TransferPacket, read_packet, write_packet};
+    use crate::download::transfer::{PROTOCOL_EDONKEY, TransferPacket, write_packet};
     use crate::share::SharedLibrary;
-    use crate::upload::{UploadPayloadSource, UploadService};
+    use crate::upload::UploadService;
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
     #[tokio::test]
-    async fn transfer_handler_serves_requestparts_with_sendingpart() {
+    async fn transfer_round_trip_verifies_a_real_zero_filled_file() {
+        use crate::download::{CreateDownloadRequest, DownloadServiceConfig, PartState};
+        use crate::share::{canonicalize_share_roots, index_shared_files};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rust-mule-transfer-{}-{nonce}", std::process::id()));
+        let shared = root.join("share");
+        let data = root.join("data");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(shared.join("zeros.bin"), [0; 5]).unwrap();
+        let roots = canonicalize_share_roots(&[shared.display().to_string()], &data).unwrap();
+        let library = index_shared_files(&roots).unwrap();
+        let file = &library.files()[0];
+        let hash = file.file_id.0;
+        let cfg = DownloadServiceConfig::from_data_dir(&data);
+        let (handle, _status, join) = crate::download::start_service(cfg.clone()).await.unwrap();
+        let download = handle
+            .create_download(CreateDownloadRequest {
+                file_name: "zeros.bin".into(),
+                file_size: file.file_size,
+                file_hash_md4_hex: file.file_hash_md4_hex.clone(),
+            })
+            .await
+            .unwrap();
+        let part = download.part_number;
+        let blocks = handle.reserve_blocks(part, 1, 5).await.unwrap();
+        let uploads = Arc::new(UploadService::new(Arc::new(RwLock::new(library))));
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(async move {
+            handle_transfer_io(&mut server, Some("peer-b64"), uploads).await
+        });
+        let packet = crate::download::transfer::request_block(&mut client, hash, blocks[0])
+            .await
+            .unwrap();
+        drop(client);
+        handler.await.unwrap().unwrap();
+        let result = handle
+            .ingest_inbound_packet(part, "local".into(), packet)
+            .await
+            .unwrap();
+        assert_eq!(result.state, PartState::Completed);
+        assert_eq!(
+            std::fs::read(cfg.incoming_dir.join("zeros.bin")).unwrap(),
+            [0; 5]
+        );
+        handle.shutdown().await.unwrap();
+        join.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_handler_closes_without_sending_unavailable_content() {
         let upload_service = Arc::new(UploadService::new(Arc::new(RwLock::new(
             SharedLibrary::default(),
         ))));
@@ -1679,25 +1690,15 @@ mod tests {
         write_packet(&mut client, &request)
             .await
             .expect("write request");
-        let response = read_packet(&mut client).await.expect("read response");
-        drop(client);
-        handler.await.expect("handler join").expect("handler ok");
-
-        assert_eq!(response.opcode, protocol::OP_SENDINGPART);
-        let decoded = protocol::decode_sendingpart_payload(&response.payload).expect("decode part");
-        assert_eq!(decoded.file_hash, file_hash);
-        assert_eq!(decoded.start, block.start);
-        assert_eq!(decoded.end_exclusive, block.end + 1);
-        assert_eq!(decoded.data, vec![0; 4]);
-
+        assert!(handler.await.expect("handler join").is_err());
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty());
         let snapshot =
             upload_service.snapshot_for_hash(&crate::kad::KadId(file_hash).to_hex_lower());
-        assert_eq!(snapshot.total_requests, 1);
-        assert_eq!(snapshot.last_peer_id_hex.as_deref(), Some("peer-b64"));
-        assert_eq!(
-            snapshot.last_payload_source,
-            Some(UploadPayloadSource::ZeroFillFallback)
-        );
+        assert_eq!(snapshot.total_requests, 0);
     }
 
     #[tokio::test]
