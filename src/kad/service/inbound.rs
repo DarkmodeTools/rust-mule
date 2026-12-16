@@ -3,6 +3,33 @@ use crate::kad::wire::{
     TaglistSearchInfo, decode_kad2_publish_source_req, decode_kad2_publish_source_req_min,
 };
 
+async fn send_search_page(
+    svc: &mut KadService,
+    sock: &mut SamKadSocket,
+    cfg: &KadServiceConfig,
+    dest: &str,
+    payload: &[u8],
+    receiver_key: u32,
+    sender_key: u32,
+) -> Result<bool> {
+    let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, payload);
+    let out = if receiver_key != 0 {
+        udp_crypto::encrypt_kad_packet_with_receiver_key(&plain, receiver_key, sender_key)?
+    } else {
+        plain
+    };
+    shaper_send(
+        svc,
+        sock,
+        cfg,
+        OutboundClass::Response,
+        dest,
+        &out,
+        KADEMLIA2_SEARCH_RES,
+    )
+    .await
+}
+
 pub(super) async fn handle_inbound_impl(
     svc: &mut KadService,
     sock: &mut SamKadSocket,
@@ -188,7 +215,8 @@ pub(super) async fn handle_inbound_impl(
 
         KADEMLIA2_BOOTSTRAP_REQ => {
             svc.routing.mark_seen_by_dest(&from_dest_b64, now);
-            let contacts = svc.routing.closest_to(crypto.my_kad_id, 20, from_hash);
+            let max = crate::kad::wire::contact_limit(sock.reply_budget(), true).min(20);
+            let contacts = svc.routing.closest_to(crypto.my_kad_id, max, from_hash);
             let kad2_contacts = contacts
                 .into_iter()
                 .map(|n| crate::kad::wire::Kad2Contact {
@@ -414,7 +442,8 @@ pub(super) async fn handle_inbound_impl(
                 refresh_sender(&mut svc.routing);
             }
 
-            let max = (req.requested_contacts as usize).min(32);
+            let max = (req.requested_contacts as usize)
+                .min(crate::kad::wire::contact_limit(sock.reply_budget(), false));
             let contacts = svc.routing.closest_to(req.target, max, from_hash);
             let kad2_contacts = contacts
                 .iter()
@@ -900,45 +929,29 @@ pub(super) async fn handle_inbound_impl(
             let results = svc
                 .keyword_store_by_keyword
                 .get(&req.target)
-                .map(|m| {
-                    m.values()
-                        .skip(req.start_position as usize)
-                        .take(64)
-                        .map(|st| {
-                            (
-                                st.hit.file_id,
-                                st.hit.filename.clone(),
-                                st.hit.file_size,
-                                st.hit.file_type.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-
-            let payload = encode_kad2_search_res_keyword(crypto.my_kad_id, req.target, &results);
-            let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &payload);
-            let sender_verify_key = udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
-            let out = if decrypted.was_obfuscated && decrypted.sender_verify_key != 0 {
-                udp_crypto::encrypt_kad_packet_with_receiver_key(
-                    &plain,
-                    decrypted.sender_verify_key,
-                    sender_verify_key,
-                )?
-            } else {
-                plain
-            };
-
-            let _ = shaper_send(
+                .into_iter()
+                .flat_map(|m| m.values())
+                .skip(req.start_position as usize)
+                .map(|st| {
+                    (
+                        st.hit.file_id,
+                        st.hit.filename.as_str(),
+                        st.hit.file_size,
+                        st.hit.file_type.as_deref(),
+                    )
+                });
+            let page = keyword_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
+            let sent = send_search_page(
                 svc,
                 sock,
                 cfg,
-                OutboundClass::Response,
                 &from_dest_b64,
-                &out,
-                KADEMLIA2_SEARCH_RES,
+                &page.payload,
+                decrypted.sender_verify_key,
+                udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
             )
-            .await;
+            .await?;
+            tracing::debug!(selected = page.count, sent, "handled keyword search");
         }
 
         KADEMLIA2_SEARCH_SOURCE_REQ => {
@@ -964,64 +977,48 @@ pub(super) async fn handle_inbound_impl(
                 "recv SEARCH_SOURCE_REQ"
             );
 
-            let total_sources_for_file = svc
+            let available = svc
                 .sources_by_file
                 .get(&req.target)
-                .map(BTreeMap::len)
-                .unwrap_or(0);
+                .map_or(0, BTreeMap::len);
             let results = svc
                 .sources_by_file
                 .get(&req.target)
-                .map(|m| {
-                    m.iter()
-                        .skip(req.start_position as usize)
-                        .take(64)
-                        .map(|(sid, entry)| (*sid, entry.tcp_dest, entry.udp_dest))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let returned = results.len();
-            if returned > 0 {
+                .into_iter()
+                .flatten()
+                .skip(req.start_position as usize)
+                .map(|(sid, entry)| (*sid, &entry.tcp_dest, &entry.udp_dest));
+            let page = source_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
+            if page.count > 0 {
                 svc.stats_window.source_search_hits += 1;
             } else {
                 svc.stats_window.source_search_misses += 1;
             }
-            svc.stats_window.source_search_results_served += returned as u64;
+            let sent = send_search_page(
+                svc,
+                sock,
+                cfg,
+                &from_dest_b64,
+                &page.payload,
+                decrypted.sender_verify_key,
+                udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
+            )
+            .await?;
+            let returned = if sent { page.count } else { 0 };
+            svc.stats_window.source_search_results_served += u64::from(returned);
             tracing::info!(
                 event = "source_store_query",
                 from = %crate::i2p::b64::short(&from_dest_b64),
                 file = %crate::logging::redact_hex(&req.target.to_hex_lower()),
                 start = req.start_position,
                 file_size = req.file_size,
-                available = total_sources_for_file,
+                available,
+                selected = page.count,
                 returned,
-                hit = returned > 0,
-                "served SEARCH_SOURCE_REQ from source store"
+                sent,
+                hit = page.count > 0,
+                "handled SEARCH_SOURCE_REQ from source store"
             );
-
-            let payload = encode_kad2_search_res_sources(crypto.my_kad_id, req.target, &results);
-            let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &payload);
-            let sender_verify_key = udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
-            let out = if decrypted.was_obfuscated && decrypted.sender_verify_key != 0 {
-                udp_crypto::encrypt_kad_packet_with_receiver_key(
-                    &plain,
-                    decrypted.sender_verify_key,
-                    sender_verify_key,
-                )?
-            } else {
-                plain
-            };
-
-            let _ = shaper_send(
-                svc,
-                sock,
-                cfg,
-                OutboundClass::Response,
-                &from_dest_b64,
-                &out,
-                KADEMLIA2_SEARCH_RES,
-            )
-            .await;
         }
 
         KADEMLIA2_SEARCH_RES => {

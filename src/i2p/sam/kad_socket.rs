@@ -13,6 +13,18 @@ pub enum SamKadSocket {
 }
 
 impl SamKadSocket {
+    // SAM recommends about 11 KB for delivery reliability. For forwarding
+    // leave room for the SAM header under a 9,216-byte local UDP limit.
+    pub(crate) const TCP_REPLY_BYTES: usize = 11_000;
+    pub(crate) const UDP_REPLY_BYTES: usize = 8_192;
+
+    pub(crate) fn reply_budget(&self) -> usize {
+        match self {
+            Self::UdpForward(_) => Self::UDP_REPLY_BYTES,
+            Self::Tcp(_) => Self::TCP_REPLY_BYTES,
+        }
+    }
+
     pub fn transport_name(&self) -> &'static str {
         match self {
             Self::UdpForward(_) => "udp_forward",

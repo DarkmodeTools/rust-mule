@@ -1090,3 +1090,95 @@ fn shaper_cleanup_evicts_stale_peer_state() {
     assert!(!svc.shaper_last_peer_send.contains_key("old-peer"));
     assert!(svc.shaper_last_peer_send.contains_key("new-peer"));
 }
+
+async fn loopback_kad() -> (
+    KadService,
+    SamKadSocket,
+    tokio::net::UdpSocket,
+    KadServiceCrypto,
+    KadServiceConfig,
+) {
+    let local = std::net::Ipv4Addr::LOCALHOST;
+    let bridge = tokio::net::UdpSocket::bind((local, 0)).await.unwrap();
+    let sock = crate::i2p::sam::SamDatagramSocket::bind_for_forwarding(
+        "test",
+        local.into(),
+        bridge.local_addr().unwrap().port(),
+        local.into(),
+        0,
+    )
+    .await
+    .unwrap();
+    let (_tx, rx) = mpsc::channel(1);
+    let crypto = KadServiceCrypto {
+        my_kad_id: KadId([9; 16]),
+        my_dest_hash: 42,
+        udp_key_secret: 10,
+        my_dest: [9; I2P_DEST_LEN],
+        my_transfer_dest: [10; I2P_DEST_LEN],
+    };
+    let cfg = KadServiceConfig {
+        outbound_shaper_global_min_interval_ms: 0,
+        outbound_shaper_peer_min_interval_ms: 0,
+        ..Default::default()
+    };
+    (
+        KadService::new(crypto.my_kad_id, rx),
+        SamKadSocket::UdpForward(sock),
+        bridge,
+        crypto,
+        cfg,
+    )
+}
+
+#[tokio::test]
+async fn source_reply_counts_only_sent_records_and_honors_offset() {
+    let (mut svc, mut sock, bridge, crypto, cfg) = loopback_kad().await;
+    let file = KadId([8; 16]);
+    let dest = make_node(1, 8).udp_dest_b64();
+    for i in 0..64u8 {
+        let source_id = KadId([i; 16]);
+        svc.sources_by_file.entry(file).or_default().insert(
+            source_id,
+            KadSourceEntry {
+                source_id,
+                tcp_dest: [i; I2P_DEST_LEN],
+                udp_dest: [i; I2P_DEST_LEN],
+            },
+        );
+    }
+    let request = KadPacket::encode(
+        KADEMLIA2_SEARCH_SOURCE_REQ,
+        &encode_kad2_search_source_req(file, 7, 2048),
+    );
+    handle_inbound(
+        &mut svc,
+        &mut sock,
+        dest.clone(),
+        request.clone(),
+        crypto,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    let mut bytes = vec![0; 10_000];
+    let n = tokio::time::timeout(Duration::from_secs(2), bridge.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, frame) = bytes[..n].split_at(bytes[..n].iter().position(|&b| b == 10).unwrap() + 1);
+    assert!(frame.len() <= sock.reply_budget());
+    let decoded = decode_kad2_search_res(&KadPacket::decode(frame).unwrap().payload).unwrap();
+    assert_eq!(decoded.results.len(), 10);
+    assert_eq!(decoded.results[0].answer, KadId([7; 16]));
+    assert_eq!(svc.stats_window.source_search_results_served, 10);
+
+    // A shaper drop is still a store hit, but serves no additional records.
+    svc.shaper_global_sent_in_window
+        .insert(OutboundClass::Response, u32::MAX);
+    handle_inbound(&mut svc, &mut sock, dest, request, crypto, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(svc.stats_window.source_search_hits, 2);
+    assert_eq!(svc.stats_window.source_search_results_served, 10);
+}

@@ -9,7 +9,7 @@ use crate::{
         TAG_KADMISCOPTIONS, TaglistSearchInfo, decode_kad1_req, decode_kad2_bootstrap_res,
         decode_kad2_hello, decode_kad2_publish_source_req, decode_kad2_publish_source_req_min,
         decode_kad2_req, decode_kad2_search_source_req, encode_kad2_hello, encode_kad2_hello_req,
-        encode_kad2_publish_res_for_source, encode_kad2_res, encode_kad2_search_res_sources,
+        encode_kad2_publish_res_for_source, encode_kad2_res, source_page,
     },
     kad::{KadId, udp_crypto},
     nodes::imule::ImuleNode,
@@ -593,7 +593,8 @@ pub async fn bootstrap(
                     continue;
                 }
 
-                let max = (req.requested_contacts as usize).min(32);
+                let max = (req.requested_contacts as usize)
+                    .min(crate::kad::wire::contact_limit(sock.reply_budget(), false));
                 let known = nodes
                     .iter()
                     .cloned()
@@ -733,18 +734,12 @@ pub async fn bootstrap(
                 // iMule answers kad2 searches even if it has no results, to avoid clients waiting.
                 let results = sources_by_file
                     .get(&req.target)
-                    .map(|m| {
-                        m.iter()
-                            .skip(req.start_position as usize)
-                            .take(64)
-                            .map(|(sid, (tcp_dest, udp_dest))| (*sid, *tcp_dest, *udp_dest))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-
-                let payload =
-                    encode_kad2_search_res_sources(crypto.my_kad_id, req.target, &results);
-                let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &payload);
+                    .into_iter()
+                    .flatten()
+                    .skip(req.start_position as usize)
+                    .map(|(sid, (tcp, udp))| (*sid, tcp, udp));
+                let page = source_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
+                let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &page.payload);
 
                 let sender_verify_key =
                     udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
@@ -779,7 +774,7 @@ pub async fn bootstrap(
                     search_res_sent += 1;
                     tracing::debug!(
                         to = %crate::i2p::b64::short(&recv.from_destination),
-                        results = results.len(),
+                        results = page.count,
                         "sent KAD2 SEARCH_RES (sources)"
                     );
                 }

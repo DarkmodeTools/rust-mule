@@ -1,3 +1,4 @@
+use super::datagram::ensure_outbound_payload_size;
 use crate::i2p::sam::protocol::{SamCommand, SamReply};
 use crate::i2p::sam::{SamDatagramRecv, SamError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -144,7 +145,7 @@ impl SamDatagramTcp {
                 "must create a DATAGRAM session before sending",
             ));
         }
-        ensure_datagram_payload_size(payload.len())?;
+        ensure_outbound_payload_size(payload.len())?;
         self.flush_pending_pong().await?;
 
         let header = format!(
@@ -403,15 +404,6 @@ fn build_pong_line_for_ping(line: &str) -> Option<String> {
     }
 }
 
-fn ensure_datagram_payload_size(payload_len: usize) -> Result<(), SamError> {
-    if payload_len > MAX_DGRAM_TCP_SIZE {
-        return Err(SamError::protocol(format!(
-            "DATAGRAM payload too large: {payload_len} > {MAX_DGRAM_TCP_SIZE}"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,9 +571,19 @@ mod tests {
         assert_eq!(build_pong_line_for_ping("SESSION STATUS RESULT=OK"), None);
     }
 
+    #[tokio::test]
+    async fn tcp_repliable_datagram_boundary() {
+        let (mut sock, _bridge) = loopback_pair().await;
+        sock.hello_done = true;
+        sock.session_id = "test".into();
+        sock.send_to("peer", &vec![1; 31_744]).await.unwrap();
+        let err = sock.send_to("peer", &vec![1; 31_745]).await.unwrap_err();
+        assert!(matches!(err, SamError::Protocol { .. }));
+    }
+
     #[test]
     fn rejects_oversized_outbound_payload() {
-        let err = ensure_datagram_payload_size((64 * 1024) + 1).unwrap_err();
+        let err = ensure_outbound_payload_size((64 * 1024) + 1).unwrap_err();
         assert!(matches!(err, SamError::Protocol { .. }));
     }
 }

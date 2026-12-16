@@ -917,46 +917,117 @@ pub fn decode_kad2_publish_res_key(payload: &[u8]) -> Result<Kad2PublishResKey> 
     Ok(Kad2PublishResKey { key, load })
 }
 
+// Reserve both KAD header bytes and the larger obfuscated envelope, even
+// on plain replies. A bootstrap reply also carries the sender's contact.
+const REPLY_OVERHEAD: usize = 2 + crate::kad::udp_crypto::OUTBOUND_OVERHEAD;
+
+pub(crate) fn contact_limit(budget: usize, bootstrap: bool) -> usize {
+    let header = if bootstrap {
+        KAD2_CONTACT_MIN_WIRE_BYTES + 2
+    } else {
+        16 + 1
+    };
+    budget.saturating_sub(REPLY_OVERHEAD + header) / KAD2_CONTACT_MIN_WIRE_BYTES
+}
+
+pub(crate) struct SearchPage {
+    pub payload: Vec<u8>,
+    pub count: u16,
+}
+
+fn search_page<T>(
+    my_id: KadId,
+    key: KadId,
+    budget: usize,
+    results: impl Iterator<Item = T>,
+    write_entry: impl Fn(&mut Vec<u8>, T),
+) -> SearchPage {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&my_id.to_crypt_bytes());
+    payload.extend_from_slice(&key.to_crypt_bytes());
+    let count_offset = payload.len();
+    let mut count = 0u16;
+    payload.extend_from_slice(&count.to_le_bytes());
+    for item in results.take(64) {
+        let start = payload.len();
+        write_entry(&mut payload, item);
+        if payload.len() + REPLY_OVERHEAD > budget {
+            // The next page resumes at this record, never in its taglist.
+            payload.truncate(start);
+            break;
+        }
+        count += 1;
+    }
+    payload[count_offset..count_offset + 2].copy_from_slice(&count.to_le_bytes());
+    SearchPage { payload, count }
+}
+
+pub(crate) fn source_page<'a>(
+    my_id: KadId,
+    key: KadId,
+    budget: usize,
+    results: impl Iterator<Item = (KadId, &'a [u8; I2P_DEST_LEN], &'a [u8; I2P_DEST_LEN])>,
+) -> SearchPage {
+    search_page(
+        my_id,
+        key,
+        budget,
+        results,
+        |out, (source_id, tcp_dest, udp_dest)| {
+            out.extend_from_slice(&source_id.to_crypt_bytes());
+            write_source_taglist(out, tcp_dest, udp_dest);
+        },
+    )
+}
+
+pub(crate) fn keyword_page<'a>(
+    my_id: KadId,
+    key: KadId,
+    budget: usize,
+    results: impl Iterator<Item = (KadId, &'a str, u64, Option<&'a str>)>,
+) -> SearchPage {
+    search_page(
+        my_id,
+        key,
+        budget,
+        results,
+        |out, (file_id, name, size, kind)| {
+            out.extend_from_slice(&file_id.to_crypt_bytes());
+            write_keyword_taglist(out, name, size, kind);
+        },
+    )
+}
+
+/// Encode one page. Advance the next start position by the encoded count.
 pub fn encode_kad2_search_res_sources(
     my_id: KadId,
     key: KadId,
     results: &[(KadId, [u8; I2P_DEST_LEN], [u8; I2P_DEST_LEN])],
 ) -> Vec<u8> {
-    // iMule `CIndexed::SendResults` (kad2):
-    // <sender KadID u128><key u128><count u16><result>*count
-    // where result = <answer u128><taglist>
-    let mut out = Vec::new();
-    out.extend_from_slice(&my_id.to_crypt_bytes());
-    out.extend_from_slice(&key.to_crypt_bytes());
-    out.extend_from_slice(&(results.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    for (source_id, tcp_dest, udp_dest) in results.iter().take(u16::MAX as usize) {
-        out.extend_from_slice(&source_id.to_crypt_bytes());
-        write_source_taglist(&mut out, tcp_dest, udp_dest);
-    }
-    out
+    source_page(
+        my_id,
+        key,
+        crate::i2p::sam::SamKadSocket::TCP_REPLY_BYTES,
+        results.iter().map(|(id, tcp, udp)| (*id, tcp, udp)),
+    )
+    .payload
 }
 
+/// Encode one page, preserving whole variable-length records.
 pub fn encode_kad2_search_res_keyword(
     my_id: KadId,
     keyword: KadId,
     results: &[(KadId, String, u64, Option<String>)],
 ) -> Vec<u8> {
-    // Same Kad2 results container as sources:
-    // <sender u128><key u128><count u16><answer u128><taglist>
-    let mut out = Vec::new();
-    out.extend_from_slice(&my_id.to_crypt_bytes());
-    out.extend_from_slice(&keyword.to_crypt_bytes());
-    out.extend_from_slice(&(results.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    for (file_id, filename, file_size, file_type) in results.iter().take(u16::MAX as usize) {
-        out.extend_from_slice(&file_id.to_crypt_bytes());
-        write_keyword_taglist(
-            &mut out,
-            filename.as_str(),
-            *file_size,
-            file_type.as_deref(),
-        );
-    }
-    out
+    keyword_page(
+        my_id,
+        keyword,
+        crate::i2p::sam::SamKadSocket::TCP_REPLY_BYTES,
+        results
+            .iter()
+            .map(|(id, name, size, kind)| (*id, name.as_str(), *size, kind.as_deref())),
+    )
+    .payload
 }
 
 fn write_source_taglist(
@@ -1522,6 +1593,82 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_pages_respect_both_envelopes() {
+        let id = KadId([1; 16]);
+        let dest = [2; I2P_DEST_LEN];
+        let contact = Kad2Contact {
+            kad_version: 8,
+            node_id: id,
+            udp_dest: dest,
+        };
+        for budget in [8192, 11_000] {
+            for bootstrap in [false, true] {
+                let contacts = vec![contact.clone(); contact_limit(budget, bootstrap)];
+                let payload = if bootstrap {
+                    encode_kad2_bootstrap_res(id, 8, &dest, &contacts)
+                } else {
+                    encode_kad2_res(id, &contacts)
+                };
+                let len = payload.len() + REPLY_OVERHEAD;
+                assert!(len <= budget);
+                assert!(len + KAD2_CONTACT_MIN_WIRE_BYTES > budget);
+            }
+        }
+    }
+
+    #[test]
+    fn search_source_pages_fit_after_obfuscation_and_resume_in_order() {
+        let peer = KadId([1; 16]);
+        let key = KadId([2; 16]);
+        let sources: Vec<_> = (0..64u8)
+            .map(|i| (KadId([i; 16]), [i; I2P_DEST_LEN], [i; I2P_DEST_LEN]))
+            .collect();
+        let mut offset = 0;
+        while offset < sources.len() {
+            let page = encode_kad2_search_res_sources(peer, key, &sources[offset..]);
+            let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &page);
+            let encrypted =
+                crate::kad::udp_crypto::encrypt_kad_packet_with_receiver_key(&plain, 7, 9).unwrap();
+            assert!(
+                encrypted.len() <= 11_000,
+                "encoded {} bytes",
+                encrypted.len()
+            );
+            let decoded = decode_kad2_search_res(&page).unwrap();
+            assert_eq!(decoded.results.len(), (64 - offset).min(13));
+            for row in decoded.results {
+                assert_eq!(row.answer, sources[offset].0);
+                offset += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn search_keyword_pages_fit_whole_variable_size_records() {
+        let id = KadId([2; 16]);
+        let results: Vec<_> = (0..64u8)
+            .map(|i| {
+                (
+                    KadId([i; 16]),
+                    "å".repeat(1000 + i as usize),
+                    100,
+                    Some("video".to_owned()),
+                )
+            })
+            .collect();
+        let encoded = encode_kad2_search_res_keyword(id, id, &results);
+        assert!(encoded.len() + 18 <= 11_000);
+        let page = decode_kad2_search_res(&encoded).unwrap();
+        assert_eq!(page.results.len(), 5);
+        for (row, expected) in page.results.iter().zip(results.iter()) {
+            assert_eq!(row.answer, expected.0);
+            assert_eq!(row.tags.filename.as_ref(), Some(&expected.1));
+        }
+        let empty = encode_kad2_search_res_keyword(id, id, &[]);
+        assert!(decode_kad2_search_res(&empty).unwrap().results.is_empty());
+    }
 
     #[test]
     fn decodes_unpacked_packet() {
