@@ -20,5 +20,6 @@ tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "1.49.0", features = ["test-util"] }
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
 tower = { version = "0.5.2", features = ["util"] }

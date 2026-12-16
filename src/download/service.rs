@@ -951,7 +951,7 @@ struct ManagedDownload {
     met: PartMet,
     transfer_rate: RollingTransferRate,
     leases: Vec<InflightLease>,
-    cooldown_until: Option<Instant>,
+    cooldown_until: Option<tokio::time::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -1159,7 +1159,7 @@ async fn reserve_blocks(
         .ok_or(DownloadError::NotFound(part_number))?;
     pipeline_stats.reserve_calls_total = pipeline_stats.reserve_calls_total.saturating_add(1);
     if let Some(until) = d.cooldown_until {
-        if Instant::now() < until {
+        if tokio::time::Instant::now() < until {
             pipeline_stats.reserve_denied_cooldown_total = pipeline_stats
                 .reserve_denied_cooldown_total
                 .saturating_add(1);
@@ -1314,7 +1314,7 @@ async fn mark_block_failed(
     };
     d.met.downloaded_bytes = received_bytes(&d.met);
     d.met.updated_unix_secs = now_secs();
-    d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
+    d.cooldown_until = Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
     save_part_met(&d.met_path, &d.met).await?;
     Ok(summary_from_download(d))
 }
@@ -1354,7 +1354,8 @@ async fn peer_disconnected(
             }
             d.met.downloaded_bytes = received_bytes(&d.met);
             d.met.updated_unix_secs = now_secs();
-            d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
+            d.cooldown_until =
+                Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
             save_part_met(&d.met_path, &d.met).await?;
         }
     }
@@ -1395,7 +1396,8 @@ async fn process_timeouts(
             }
             d.met.downloaded_bytes = received_bytes(&d.met);
             d.met.updated_unix_secs = now_secs();
-            d.cooldown_until = Some(Instant::now() + retry_backoff_delay(d.met.retry_count));
+            d.cooldown_until =
+                Some(tokio::time::Instant::now() + retry_backoff_delay(d.met.retry_count));
             save_part_met(&d.met_path, &d.met).await?;
             changed_any = true;
         }
@@ -2299,7 +2301,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transfer_reserve_fail_retry_and_receive_updates_progress() {
         let root = temp_dir("transfer");
         let cfg = DownloadServiceConfig::from_data_dir(&root);
@@ -2333,7 +2335,7 @@ mod tests {
             .expect("reserve again immediate");
         assert!(again.is_empty());
 
-        tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_BASE_MS + 75)).await;
+        tokio::time::advance(Duration::from_millis(RETRY_BACKOFF_BASE_MS)).await;
         let again = handle
             .reserve_blocks(d.part_number, 1, 200)
             .await
@@ -2482,7 +2484,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn mark_block_failed_enforces_short_retry_cooldown() {
         let root = temp_dir("retry-cooldown");
         let cfg = DownloadServiceConfig::from_data_dir(&root);
@@ -2521,7 +2523,7 @@ mod tests {
         assert_eq!(status.reserve_denied_peer_cap_total, 0);
         assert_eq!(status.reserve_denied_download_cap_total, 0);
 
-        tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_BASE_MS + 75)).await;
+        tokio::time::advance(Duration::from_millis(RETRY_BACKOFF_BASE_MS)).await;
         let after = handle
             .reserve_blocks_for_peer(d.part_number, "peer-a".to_string(), 1, 100)
             .await

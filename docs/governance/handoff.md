@@ -9,6 +9,7 @@ This file exists because chat sessions are not durable project memory. In the ne
   - Supersede the TCP budget below with 10,240 bytes including encryption. Retain 8,192 for forwarding. Send whole records across bounded pages and count only successful sends.
   - Match one logical search, accept distinct rows for up to 15 seconds after the first page within the original deadline and cap packets, bytes and rows. Empty first replies close the request.
   - Use KAD version 8, advertise the stream destination in bootstrap replies, check ACK identity and key against the pending challenge and return verified ordinary referrals.
+  - A coverage runner consumed the 200 ms download retry window during I/O. Use Tokio time for cooldowns and advance a paused clock in the two regression tests. Both passed 50 consecutive runs. Retry durations are unchanged.
   - Formatting, Clippy with warnings denied, 258 Rust tests and offline KAD smoke passed. The 12+1 source comparison uses loopback fixtures. Live I2P timing and cross-client trials remain open.
 
 - 2026-12-16 — KAD reply budgets and lookup tracking on `feature/transfer-integrity-sam`.
