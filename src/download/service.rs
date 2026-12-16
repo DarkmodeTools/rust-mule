@@ -2,8 +2,8 @@ use crate::download::errors::{DownloadError, DownloadStoreError};
 use crate::download::protocol;
 use crate::download::store::{
     ByteRange, KnownMetEntry, PartMet, PartState, RecoveredDownload, allocate_next_part_number,
-    append_known_met_entry, load_known_met_entries, met_path_for_part, part_path_for_part,
-    save_part_met, scan_recoverable_downloads,
+    append_known_met_entry, load_known_met_entries, merge_ranges, met_path_for_part,
+    part_path_for_part, save_part_met, scan_recoverable_downloads,
 };
 use crate::transfer_rate::{RollingTransferRate, TransferRateSnapshot};
 use std::path::{Path, PathBuf};
@@ -2050,25 +2050,6 @@ fn total_missing(ranges: &[ByteRange]) -> u64 {
         .iter()
         .map(|r| r.end.saturating_sub(r.start) + 1)
         .sum()
-}
-
-fn merge_ranges(ranges: &mut Vec<ByteRange>) {
-    if ranges.is_empty() {
-        return;
-    }
-    ranges.sort_by_key(|r| (r.start, r.end));
-    let mut merged = Vec::with_capacity(ranges.len());
-    let mut cur = ranges[0];
-    for r in ranges.iter().copied().skip(1) {
-        if r.start <= cur.end.saturating_add(1) {
-            cur.end = cur.end.max(r.end);
-        } else {
-            merged.push(cur);
-            cur = r;
-        }
-    }
-    merged.push(cur);
-    *ranges = merged;
 }
 
 fn subtract_range(ranges: &[ByteRange], start: u64, end: u64) -> Vec<ByteRange> {

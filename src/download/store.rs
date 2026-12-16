@@ -55,7 +55,27 @@ pub struct KnownMetEntry {
     pub completed_unix_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) fn merge_ranges(ranges: &mut Vec<ByteRange>) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged = Vec::with_capacity(ranges.len());
+    let mut cur = ranges[0];
+    for r in ranges.iter().copied().skip(1) {
+        if r.start <= cur.end.saturating_add(1) {
+            cur.end = cur.end.max(r.end);
+        } else {
+            merged.push(cur);
+            cur = r;
+        }
+    }
+    merged.push(cur);
+    *ranges = merged;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LoadedMetSource {
     Primary,
     Backup,

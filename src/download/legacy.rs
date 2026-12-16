@@ -1,6 +1,9 @@
-//! Normal iMule 2.3.x part.met and known.met records. No filesystem access.
+//! Normal iMule 2.3.x part.met and known.met records.
 //! Decoded names are untrusted metadata, never destination paths.
 //! Preserve original tag order, widths, duplicates and unrecognized IDs.
+
+mod recovery;
+pub use recovery::{OtherCopy, RecoveredPart, Verification, recover_part};
 
 use super::{ByteRange, hash::PART_SIZE};
 use crate::kad::md4;
@@ -151,10 +154,14 @@ pub fn encode_part(record: &Record) -> Result<Vec<u8>> {
 pub fn decode_part(input: &[u8]) -> Result<Record> {
     let mut r = Reader::new(input)?;
     let version = r.byte()?;
-    if !matches!(version, 0xe0 | 0xe2)
-        || (version == 0xe0 && input.get(24..28) == Some(&[0, 0, 2, 1]))
-    {
-        return Err(invalid("unsupported part.met layout"));
+    if version == 0xe1 || (version == 0xe0 && input.get(24..28) == Some(&[0, 0, 2, 1])) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "split or hybrid part.met",
+        ));
+    }
+    if !matches!(version, 0xe0 | 0xe2) {
+        return Err(invalid("invalid part.met version"));
     }
     let record = r.record(false)?;
     if !r.0.is_empty() || (version == 0xe2) != (record.size > SMALL_MAX) {
@@ -273,7 +280,7 @@ impl<'a> Reader<'a> {
     fn header(&mut self) -> Result<(u8, u8)> {
         let kind = self.byte()?;
         if kind & 0x80 == 0 && u16::from_le_bytes(self.array()?) != 1 {
-            return Err(invalid("unsupported named tag"));
+            return Err(Error::new(ErrorKind::Unsupported, "unsupported named tag"));
         }
         Ok((kind & 0x7f, self.byte()?))
     }
@@ -311,7 +318,7 @@ impl<'a> Reader<'a> {
                     7 => u32::from_le_bytes(self.array()?) as usize,
                     10 => self.byte()?.into(),
                     0x27 => 387,
-                    _ => return Err(invalid("unsupported tag type")),
+                    _ => return Err(Error::new(ErrorKind::Unsupported, "unsupported tag type")),
                 };
                 self.take(n)?;
                 Value::Other

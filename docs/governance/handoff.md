@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — Read-only legacy recovery on `feature/imule-legacy-storage`.
+  - Added `download::legacy::recover_part` and `imule_part_inspect`. Prefer the validated primary, fall back to the backup and borrow a verified hashset only for the same file ID and size.
+  - Merge short tails into the gap map, report excess bytes without truncating and reopen damaged completed parts in memory. Without a hashset, report unchecked parts or verify a gapless file against its eD2k ID.
+  - Formatting, Clippy with warnings denied, 282 local Rust tests and offline KAD smoke passed. Independent OpenSSL fixtures confirmed exact middle-part recovery and short-tail handling. Original checksums, filenames and modification times stayed unchanged.
+  - Next, stage recovered copies with exclusive ownership and recoverable writes. Native JSON remains active. Live cross-client resume is unverified.
+
 - 2026-12-16 — Start legacy storage on `feature/imule-legacy-storage` from merged PRs #78 and #77.
   - Use one authoritative writer per directory. Native JSON remains active. The iMule readers and writers are in-memory APIs for normal binary part and known records. No in-place conversion or active legacy resume.
   - Preserve supported tag bytes, translate gap ends and validate supplied hashsets. Protect binary metadata from JSON fallback, quarantine and replacement. Use a separate native known-file index when a foreign primary exists.

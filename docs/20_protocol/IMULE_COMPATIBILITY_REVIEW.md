@@ -25,8 +25,9 @@ The numbers refer to the findings below. The first group concerns the KAD change
 
 - [x] Check for foreign metadata before native writes or quarantine. Verify that startup leaves binary originals byte-identical (9).
 - [x] Round-trip normal binary part and known records in memory. Preserve supported tags when editing gaps (9).
-- [ ] Import and export binary metadata using copies. Restore missing ranges and backup state, retain source seeds and preserve unsupported data (9).
-- [ ] Validate part hashsets, reopen corrupted ranges and verify the final eD2k ID before publication (10).
+- [x] Recover a primary or backup on copies, reconcile the payload length and preserve original metadata, payloads and seeds (9).
+- [x] Validate supplied hashsets and reopen damaged completed parts during [read-only inspection](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md#inspect-a-stopped-download) (10).
+- [ ] Stage import and export on copies, retain source seeds and preserve unsupported data. Verify the final eD2k ID before publishing any resumed legacy download (9–10).
 - [ ] Read versioned nodes files and bootstrap variants from both clients. Retain v2 round-trip coverage (11).
 
 ### Complete peer transfers and mixed-client testing
