@@ -1,3 +1,4 @@
+pub(crate) mod queue;
 use crate::download::protocol;
 use crate::share::{self, SharedLibrary};
 use crate::transfer_rate::{RollingTransferRate, TransferRateSnapshot};
@@ -87,12 +88,28 @@ pub struct UploadPayloadBuild {
 pub struct UploadService {
     shared_library: Arc<RwLock<SharedLibrary>>,
     activity: Arc<UploadActivityTracker>,
+    queue: Arc<queue::Queue>,
 }
 
 impl UploadService {
     pub fn new(shared_library: Arc<RwLock<SharedLibrary>>) -> Self {
+        Self::with_limit(
+            shared_library,
+            crate::config::SamConfig::default().max_active_uploads,
+        )
+    }
+
+    pub(crate) fn enqueue(&self, peer: Option<&str>, hash: [u8; 16]) -> Option<queue::Ticket> {
+        self.queue.join(peer, hash)
+    }
+
+    pub(crate) fn with_limit(
+        shared_library: Arc<RwLock<SharedLibrary>>,
+        limit: std::num::NonZeroU16,
+    ) -> Self {
         Self {
             shared_library,
+            queue: Arc::new(queue::Queue::new(limit)),
             activity: Arc::new(UploadActivityTracker::default()),
         }
     }
@@ -144,6 +161,10 @@ impl UploadService {
 
     pub fn snapshot_all(&self) -> Vec<UploadActivitySnapshot> {
         self.activity.snapshot_all()
+    }
+
+    pub(crate) async fn part_hashes(&self, hash: &[u8; 16]) -> Option<Arc<[[u8; 16]]>> {
+        self.shared_library.read().await.part_hashes(hash)
     }
 
     pub(crate) async fn shared_name(&self, hash: &[u8; 16]) -> Option<String> {

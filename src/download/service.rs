@@ -176,9 +176,36 @@ pub enum DownloadCommand {
 #[derive(Clone)]
 pub struct DownloadServiceHandle {
     tx: mpsc::Sender<DownloadCommand>,
+    hashsets: Option<mpsc::Sender<imule::HashsetRequest>>,
 }
 
 impl DownloadServiceHandle {
+    /// Query a staged slot, or install a solicited set before reserving bytes.
+    /// Native downloads keep their whole-file verification path.
+    pub(crate) async fn peer_hashset(
+        &self,
+        part_number: u16,
+        id: [u8; 16],
+        size: u64,
+        parts: Option<Vec<[u8; 16]>>,
+    ) -> Result<bool> {
+        let Some(sender) = &self.hashsets else {
+            return Ok(false);
+        };
+        let (reply, rx) = oneshot::channel();
+        sender
+            .send(imule::HashsetRequest {
+                part_number,
+                id,
+                size,
+                parts,
+                reply,
+            })
+            .await
+            .map_err(|_| DownloadError::ChannelClosed)?;
+        rx.await.map_err(|_| DownloadError::ChannelClosed)?
+    }
+
     pub async fn ping(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -523,7 +550,7 @@ impl DownloadServiceHandle {
                 }
             }
         });
-        Self { tx }
+        Self { tx, hashsets: None }
     }
 }
 
@@ -576,7 +603,7 @@ pub async fn start_service(mut cfg: DownloadServiceConfig) -> Result<RunningServ
 fn launch(
     cfg: DownloadServiceConfig,
     recovered: Vec<RecoveredDownload>,
-    legacy: Option<imule::Workspace>,
+    legacy: Option<imule::Opened>,
 ) -> RunningService {
     let recovered_count = recovered.len();
     let (tx, rx) = mpsc::channel(128);
@@ -594,10 +621,12 @@ fn launch(
         reserve_empty_no_missing_total: 0,
         started_at,
     });
+    let (hash_tx, hash_rx) = mpsc::channel(2);
+    let hashsets = legacy.is_some().then_some(hash_tx);
     let join = tokio::spawn(run_service(
-        rx, status_tx, started_at, recovered, cfg, legacy,
+        rx, status_tx, started_at, recovered, cfg, legacy, hash_rx,
     ));
-    (DownloadServiceHandle { tx }, status_rx, join)
+    (DownloadServiceHandle { tx, hashsets }, status_rx, join)
 }
 
 async fn ensure_dirs(cfg: &DownloadServiceConfig) -> Result<()> {
@@ -622,7 +651,8 @@ async fn run_service(
     started_at: Instant,
     recovered: Vec<RecoveredDownload>,
     cfg: DownloadServiceConfig,
-    legacy: Option<imule::Workspace>,
+    mut legacy: Option<imule::Opened>,
+    mut hash_rx: mpsc::Receiver<imule::HashsetRequest>,
 ) -> Result<()> {
     let DownloadServiceConfig {
         download_dir,
@@ -646,7 +676,7 @@ async fn run_service(
         downloads.insert(
             met.part_number,
             ManagedDownload {
-                legacy: legacy.clone(),
+                legacy: legacy.as_ref().map(|opened| opened.workspace.clone()),
                 met_path: r.met_path,
                 part_path: r.part_path,
                 met,
@@ -668,6 +698,9 @@ async fn run_service(
 
     loop {
         tokio::select! {
+            Some(request) = hash_rx.recv(), if legacy.is_some() => {
+                imule::hashset_request(request,&mut downloads,&mut legacy).await;
+            }
             _ = timeout_tick.tick() => {
                 let changed = process_timeouts(&mut downloads).await?;
                 let finalized = finalize_completed_downloads(

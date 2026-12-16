@@ -278,7 +278,10 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
             .map_err(|err| AppError::InvalidState(err.to_string()))?;
     let shared_library = Arc::new(tokio::sync::RwLock::new(shared_library_build.library));
     let publish_tracker = Arc::new(crate::publish::SharedPublishTracker::default());
-    let upload_service = Arc::new(crate::upload::UploadService::new(shared_library.clone()));
+    let upload_service = Arc::new(crate::upload::UploadService::with_limit(
+        shared_library.clone(),
+        config.sam.max_active_uploads,
+    ));
     let transfer_runtime_stats = Arc::new(crate::api::TransferRuntimeStats::default());
     let shared_library_len = shared_library.read().await.len();
     tracing::info!(
@@ -649,9 +652,16 @@ async fn run_download_transfer_pump(
     const PUMP_TICK: Duration = Duration::from_secs(2);
     const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
     const SEARCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
-    const MAX_BLOCKS_PER_SESSION: usize = 4;
-    const BLOCK_SIZE: u64 = 64 * 1024;
-    const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_SESSIONS: usize = 4;
+    let target = PeerTarget {
+        sam_host,
+        sam_port,
+        transfer_session_id,
+        peer_identity,
+    };
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut active = HashMap::<u16, (String, tokio::task::AbortHandle)>::new();
+    let mut cursor = 0;
 
     let mut ticker = tokio::time::interval(PUMP_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -661,7 +671,14 @@ async fn run_download_transfer_pump(
     loop {
         ticker.tick().await;
 
-        let downloads = match download_handle.list().await {
+        while let Some(done) = sessions.try_join_next() {
+            if let Err(err) = done
+                && !err.is_cancelled()
+            {
+                tracing::warn!(error=%err,"download session task failed");
+            }
+        }
+        let mut downloads = match download_handle.list().await {
             Ok(items) => items,
             Err(err) => {
                 tracing::debug!(error = %err, "download transfer pump list failed");
@@ -669,8 +686,35 @@ async fn run_download_transfer_pump(
             }
         };
 
+        active.retain(|slot, (hash, task)| {
+            if task.is_finished() {
+                return false;
+            }
+            if !downloads.iter().any(|d| {
+                d.part_number == *slot
+                    && d.file_hash_md4_hex == *hash
+                    && matches!(
+                        d.state,
+                        crate::download::PartState::Queued
+                            | crate::download::PartState::Downloading
+                    )
+            }) {
+                task.abort();
+                return false;
+            }
+            true
+        });
+        let pos = downloads.partition_point(|d| d.part_number <= cursor);
+        downloads.rotate_left(pos);
+        last_search_by_file.retain(|_, at| at.elapsed() < SEARCH_MIN_INTERVAL);
         source_round = source_round.wrapping_add(1);
         for d in downloads {
+            if active.len() >= MAX_SESSIONS {
+                break;
+            }
+            if active.contains_key(&d.part_number) || d.missing_ranges == 0 {
+                continue;
+            }
             match d.state {
                 crate::download::PartState::Queued | crate::download::PartState::Downloading => {}
                 _ => continue,
@@ -722,78 +766,126 @@ async fn run_download_transfer_pump(
             let peer_id = source.source_id.to_hex_lower();
             let peer_dest = crate::i2p::b64::encode(&source.tcp_dest);
 
-            if d.missing_ranges == 0 {
-                continue;
-            }
-            // Connect and wait for upload acceptance before starting a lease.
-            let session = tokio::time::timeout(TRANSFER_IO_TIMEOUT, async {
-                let mut stream = crate::i2p::sam::SamStream::connect(
-                    &sam_host,
-                    sam_port,
-                    &transfer_session_id,
-                    &peer_dest,
-                )
-                .await?;
-                let available =
-                    peer::begin_download(&mut stream, &peer_identity, file_hash.0, file_size)
-                        .await
-                        .map_err(|err| AppError::InvalidState(err.to_string()))?;
-                Ok::<_, AppError>((stream, available))
-            })
-            .await;
-            let (mut stream, available) = match session {
-                Ok(Ok(session)) => session,
-                Ok(Err(err)) => {
-                    tracing::debug!(error=%err,part=d.part_number,"peer session rejected");
-                    continue;
-                }
-                Err(_) => {
-                    tracing::debug!(part = d.part_number, "peer negotiation timed out");
-                    continue;
-                }
-            };
-            // Only one request is outstanding. Commit each completed lease
-            // before requesting the next so slow responses cannot age a batch.
-            for _ in 0..MAX_BLOCKS_PER_SESSION {
-                let block = match download_handle
-                    .reserve_blocks_for_peer(d.part_number, peer_id.clone(), 1, BLOCK_SIZE)
+            // A ranked peer can wait without stalling unrelated downloads.
+            cursor = d.part_number;
+            let handle = download_handle.clone();
+            let peer = target.clone();
+            let slot = d.part_number;
+            let selected = d.file_hash_md4_hex.clone();
+            let task = sessions.spawn(async move {
+                if let Err(err) = peer
+                    .download(handle, d, peer_id, peer_dest, file_hash)
                     .await
                 {
-                    Ok(blocks) if !blocks.is_empty() => blocks[0],
-                    _ => break,
-                };
-                let response = if available.covers(block) {
-                    tokio::time::timeout(
-                        crate::download::service::INFLIGHT_LEASE_TIMEOUT - Duration::from_secs(1),
-                        crate::download::transfer::request_block(&mut stream, file_hash.0, block),
-                    )
+                    tracing::debug!(error=%err,part=slot,"peer session ended");
+                }
+            });
+            active.insert(slot, (selected, task));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PeerTarget {
+    sam_host: String,
+    sam_port: u16,
+    transfer_session_id: String,
+    peer_identity: peer::Identity,
+}
+
+const QUEUE_WAIT: Duration = Duration::from_secs(120);
+
+impl PeerTarget {
+    async fn download(
+        &self,
+        download_handle: crate::download::DownloadServiceHandle,
+        d: crate::download::DownloadSummary,
+        peer_id: String,
+        peer_dest: String,
+        file_hash: crate::kad::KadId,
+    ) -> AppResult<()> {
+        const MAX_BLOCKS_PER_SESSION: usize = 4;
+        const BLOCK_SIZE: u64 = 64 * 1024;
+        const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+        let needs_hashes = download_handle
+            .peer_hashset(d.part_number, file_hash.0, d.file_size, None)
+            .await?;
+        let (mut stream, available, parts) = tokio::time::timeout(TRANSFER_IO_TIMEOUT, async {
+            let mut stream = crate::i2p::sam::SamStream::connect(
+                &self.sam_host,
+                self.sam_port,
+                &self.transfer_session_id,
+                &peer_dest,
+            )
+            .await?;
+            let available =
+                peer::select_file(&mut stream, &self.peer_identity, file_hash.0, d.file_size)
                     .await
-                    .map_err(|_| "peer block timeout".to_owned())
-                    .and_then(|r| r.map_err(|err| err.to_string()))
-                } else {
-                    Err("peer lacks requested part".into())
-                };
-                let result = match response {
-                    Ok(packet) => download_handle
-                        .ingest_inbound_packet(d.part_number, peer_id.clone(), packet)
+                    .map_err(|e| AppError::InvalidState(e.to_string()))?;
+            let parts = if needs_hashes {
+                Some(
+                    peer::request_hashset(&mut stream, file_hash.0, d.file_size)
                         .await
-                        .map_err(|err| err.to_string()),
-                    Err(err) => Err(err),
-                };
-                match result {
-                    Ok(summary) if summary.state == crate::download::PartState::Downloading => (),
-                    Ok(_) => break,
-                    Err(err) => {
-                        tracing::debug!(error=%err,part=d.part_number,"peer block failed");
-                        let _ = download_handle
-                            .mark_block_failed_by_peer(d.part_number, peer_id.clone(), block, err)
-                            .await;
-                        break;
-                    }
+                        .map_err(|e| AppError::InvalidState(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, AppError>((stream, available, parts))
+        })
+        .await
+        .map_err(|_| AppError::InvalidState("peer negotiation timed out".into()))??;
+        if let Some(parts) = parts {
+            download_handle
+                .peer_hashset(d.part_number, file_hash.0, d.file_size, Some(parts))
+                .await?;
+        }
+        tokio::time::timeout(QUEUE_WAIT, peer::await_upload(&mut stream, file_hash.0))
+            .await
+            .map_err(|_| AppError::InvalidState("upload queue timed out".into()))?
+            .map_err(|e| AppError::InvalidState(e.to_string()))?;
+        // Only one request is outstanding. Commit each completed lease
+        // before requesting the next so slow responses cannot age a batch.
+        for _ in 0..MAX_BLOCKS_PER_SESSION {
+            let block = match download_handle
+                .reserve_blocks_for_peer(d.part_number, peer_id.clone(), 1, BLOCK_SIZE)
+                .await
+            {
+                Ok(blocks) if !blocks.is_empty() => blocks[0],
+                _ => break,
+            };
+            let response = if available.covers(block) {
+                tokio::time::timeout(
+                    crate::download::service::INFLIGHT_LEASE_TIMEOUT - Duration::from_secs(1),
+                    crate::download::transfer::request_block(&mut stream, file_hash.0, block),
+                )
+                .await
+                .map_err(|_| "peer block timeout".to_owned())
+                .and_then(|r| r.map_err(|err| err.to_string()))
+            } else {
+                Err("peer lacks requested part".into())
+            };
+            let result = match response {
+                Ok(packet) => download_handle
+                    .ingest_inbound_packet(d.part_number, peer_id.clone(), packet)
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(summary) if summary.state == crate::download::PartState::Downloading => (),
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::debug!(error=%err,part=d.part_number,"peer block failed");
+                    let _ = download_handle
+                        .mark_block_failed_by_peer(d.part_number, peer_id.clone(), block, err)
+                        .await;
+                    break;
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(1), peer::cancel(&mut stream)).await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(1), peer::cancel(&mut stream)).await;
+        Ok(())
     }
 }
 
@@ -972,6 +1064,13 @@ where
     )
     .await
     .map_err(|_| AppError::InvalidState("peer handshake timeout".into()))?
+    .map_err(|err| AppError::InvalidState(err.to_string()))?;
+    let _slot = tokio::time::timeout(
+        QUEUE_WAIT,
+        peer::grant_upload(stream, &upload_service, peer_dest, hash),
+    )
+    .await
+    .map_err(|_| AppError::InvalidState("upload queue timeout".into()))?
     .map_err(|err| AppError::InvalidState(err.to_string()))?;
     loop {
         let request =
@@ -1577,6 +1676,7 @@ async fn ensure_nodes_seed_files(initseed: &Path, fallback: &Path) {
 
 #[cfg(test)]
 mod tests {
+    mod hashset;
     use super::{handle_transfer_io, peer};
     fn identity() -> peer::Identity {
         peer::Identity::new(&[1; 387], [0; 387])
@@ -1625,9 +1725,10 @@ mod tests {
         let handler = tokio::spawn(async move {
             handle_transfer_io(&mut server, Some("peer-b64"), uploads, identity()).await
         });
-        peer::begin_download(&mut client, &identity(), hash, 5)
+        peer::select_file(&mut client, &identity(), hash, 5)
             .await
             .unwrap();
+        peer::await_upload(&mut client, hash).await.unwrap();
         let packet = crate::download::transfer::request_block(&mut client, hash, blocks[0])
             .await
             .unwrap();

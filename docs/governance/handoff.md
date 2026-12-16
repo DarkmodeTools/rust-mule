@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — Hashsets and upload admission on `feature/imule-peer-transfer` after integrating merged #80.
+  - Index part hashes while hashing shared files. Validate 0x36 against slot ID, size, count, sentinel and root. Install missing sets on staged copies and recheck previously unchecked parts before reserving data.
+  - Allow four active uploads by default and 120 seconds for queue admission. Restore relative waiting order for the same SAM destination and file within 60 seconds of transport loss. Keep no offline slot or durable peer history.
+  - Local formatting, strict Clippy, 317 tests and offline KAD smoke passed. The in-memory multipart transfer reused a repaired cache, installed the hashset, restarted storage and verified the published file. Queue tests covered cancellation, promotion, limits, reconnect identity and expiry.
+  - Next, exercise both directions with each live iMule client. Confirm packed responses, queue callbacks and timing. Credit-based ranking remains open.
+
 - 2026-12-16 — Opt-in staged downloads on `feature/imule-download-engine` from merged #79.
   - Set `general.download_storage = "imule"` to resume existing slots under `data_dir/imule`. Native JSON remains the default. Keep the workspace locked and retain all staged files. Create, cancel and delete are disabled in this mode.
   - Sync received bytes before saving binary gaps. Recheck newly closed parts and verify the source and incoming copy before recording completion in the workspace's binary `known.met`.

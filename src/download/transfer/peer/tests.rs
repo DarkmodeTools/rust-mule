@@ -87,7 +87,7 @@ async fn file_selection_status_and_rank_precede_acceptance() {
         assert_eq!(expect(&mut server, 0x37).await.unwrap(), HASH);
         write_packet(
             &mut server,
-            &TransferPacket::new(4, 0x47, vec![0; 12]).unwrap(),
+            &TransferPacket::new(4, 0x47, vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
         )
         .await
         .unwrap();
@@ -95,7 +95,7 @@ async fn file_selection_status_and_rank_precede_acceptance() {
         assert!(expect(&mut server, 0x39).await.unwrap().is_empty());
     });
     let size = PART_SIZE as u64 + 1;
-    let availability = begin_download(&mut client, &identity(), HASH, size)
+    let availability = select_file(&mut client, &identity(), HASH, size)
         .await
         .unwrap();
     assert!(availability.covers(BlockRange {
@@ -106,6 +106,7 @@ async fn file_selection_status_and_rank_precede_acceptance() {
         start: size - 2,
         end: size - 1
     }));
+    await_upload(&mut client, HASH).await.unwrap();
     cancel(&mut client).await.unwrap();
     remote.await.unwrap();
 }
@@ -132,4 +133,138 @@ async fn packed_wrong_file_and_early_requests_are_rejected() {
     let mut invalid_status = HASH.to_vec();
     invalid_status.extend(u64::MAX.to_le_bytes());
     assert!(status(&invalid_status, HASH, 100).is_err());
+}
+
+async fn query_hashset(id: Ed2kFileHash, size: u64, body: Vec<u8>) -> Result<Vec<Ed2kFileHash>> {
+    let (mut client, mut server) = duplex(256);
+    let task = tokio::spawn(async move {
+        let req = read_packet(&mut server).await.unwrap();
+        assert_eq!(
+            (req.protocol, req.opcode, req.payload),
+            (2, 0x35, id.to_vec())
+        );
+        send(&mut server, 0x36, body).await.unwrap();
+    });
+    let answer = request_hashset(&mut client, id, size).await;
+    task.await.unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn hashset_validates_wire_count_file_id_root_and_exact_multiple_sentinel() {
+    use crate::kad::md4::digest;
+    let size = PART_SIZE as u64;
+    let parts = [[7; 16], digest(&[])];
+    let id = digest(parts.as_flattened());
+    let mut body = id.to_vec();
+    body.extend([2, 0, 0, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(parts.as_flattened());
+    assert_eq!(query_hashset(id, size, body.clone()).await.unwrap(), parts);
+    assert_eq!(hashes::encode(id, &parts), body);
+    for offset in [0, 16, 19, 23, 24, 55] {
+        let mut bad = body.clone();
+        bad[offset] ^= 1;
+        assert!(query_hashset(id, size, bad).await.is_err());
+    }
+    let mut extra = body.clone();
+    extra.push(0);
+    assert!(query_hashset(id, size, extra).await.is_err());
+    body.pop();
+    assert!(query_hashset(id, size, body).await.is_err());
+    let parts = [[7; 16], [8; 16]];
+    let id = digest(parts.as_flattened());
+    assert!(
+        query_hashset(id, size, hashes::encode(id, &parts))
+            .await
+            .is_err()
+    );
+    assert_eq!(crate::download::hash::part_count(size - 1), Some(0));
+    assert_eq!(crate::download::hash::part_count(size * 65535), None);
+}
+
+#[tokio::test]
+async fn upload_waiter_receives_correct_fifo_rank_and_departure_releases_place() {
+    let uploads = std::sync::Arc::new(UploadService::with_limit(
+        Default::default(),
+        std::num::NonZeroU16::MIN,
+    ));
+    let slot = uploads.enqueue(None, HASH).unwrap();
+    let (mut first, mut server) = duplex(256);
+    let a = uploads.clone();
+    let waiting = tokio::spawn(async move { grant_upload(&mut server, &a, None, HASH).await });
+    let rank = read_packet(&mut first).await.unwrap();
+    assert_eq!(
+        (rank.protocol, rank.opcode, rank.payload.len()),
+        (4, 0x47, 12)
+    );
+    assert_eq!(&rank.payload[..2], &[1, 0]);
+    let (mut second, mut server) = duplex(256);
+    let b = uploads.clone();
+    let next = tokio::spawn(async move { grant_upload(&mut server, &b, None, HASH).await });
+    assert_eq!(
+        &read_packet(&mut second).await.unwrap().payload[..2],
+        &[2, 0]
+    );
+    drop(first);
+    assert!(waiting.await.unwrap().is_err());
+    assert_eq!(
+        &read_packet(&mut second).await.unwrap().payload[..2],
+        &[1, 0]
+    );
+    drop(slot);
+    assert_eq!(expect(&mut second, 0x38).await.unwrap(), Vec::<u8>::new());
+    let mut granted = next.await.unwrap().unwrap();
+    assert_eq!(granted.rank(), 0);
+    assert_eq!(uploads.enqueue(None, HASH).unwrap().rank(), 1);
+    drop(granted);
+    assert_eq!(uploads.enqueue(None, HASH).unwrap().rank(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_queue_outlives_a_block_lease_and_cancelled_waits_release_capacity() {
+    use tokio::time::{Duration, sleep, timeout};
+    let uploads = UploadService::with_limit(Default::default(), std::num::NonZeroU16::MIN);
+    let slot = uploads.enqueue(None, HASH).unwrap();
+    let (mut client, mut server) = duplex(256);
+    let remote = async {
+        expect(&mut server, 0x37).await.unwrap();
+        grant_upload(&mut server, &uploads, None, HASH)
+            .await
+            .unwrap()
+    };
+    let local = async {
+        let wait = await_upload(&mut client, HASH);
+        tokio::pin!(wait);
+        assert!(timeout(Duration::from_secs(35), &mut wait).await.is_err());
+        drop(slot);
+        wait.await.unwrap();
+    };
+    let (active, ()) = tokio::join!(remote, local);
+    let (_client, mut server) = duplex(256);
+    assert!(
+        timeout(
+            Duration::from_secs(120),
+            grant_upload(&mut server, &uploads, None, HASH)
+        )
+        .await
+        .is_err()
+    );
+    drop(active);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(uploads.enqueue(None, HASH).unwrap().rank(), 0);
+}
+
+#[test]
+fn upload_fifo_is_bounded_and_promotes_only_the_next_waiter() {
+    let uploads =
+        UploadService::with_limit(Default::default(), std::num::NonZeroU16::new(2).unwrap());
+    let mut tickets: Vec<_> = (0..130)
+        .map(|_| uploads.enqueue(None, HASH).unwrap())
+        .collect();
+    assert!(uploads.enqueue(None, HASH).is_none());
+    assert_eq!(tickets[129].rank(), 128);
+    drop(tickets.remove(1));
+    assert_eq!(tickets[1].rank(), 0);
+    assert_eq!(tickets[2].rank(), 1);
+    assert_eq!(uploads.enqueue(None, HASH).unwrap().rank(), 128);
 }

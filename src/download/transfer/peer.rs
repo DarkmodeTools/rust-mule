@@ -1,5 +1,6 @@
 //! One bounded iMule session per SAM stream, with one selected file.
 //! The caller supplies an absolute timeout for each negotiation.
+mod hashes;
 mod hello;
 use super::*;
 use crate::download::hash::PART_SIZE;
@@ -13,6 +14,8 @@ const REQUEST_NAME: u8 = 0x3b;
 const NAME_ANSWER: u8 = 0x3c;
 const SET_FILE: u8 = 0x33;
 const FILE_STATUS: u8 = 0x34;
+const HASHSET_REQUEST: u8 = 0x35;
+const HASHSET_ANSWER: u8 = 0x36;
 const START_UPLOAD: u8 = 0x37;
 const ACCEPT_UPLOAD: u8 = 0x38;
 const CANCEL: u8 = 0x39;
@@ -66,7 +69,7 @@ fn status(body: &[u8], hash: Ed2kFileHash, size: u64) -> Result<Availability> {
     Ok(Availability(body[24..].to_vec()))
 }
 
-pub(crate) async fn begin_download<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn select_file<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &Identity,
     hash: Ed2kFileHash,
@@ -89,16 +92,31 @@ pub(crate) async fn begin_download<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         Availability(Vec::new())
     };
+    Ok(available)
+}
+
+pub(crate) use hashes::request_hashset;
+
+/// Ranking changes never extend the absolute wait limit. No block is
+/// reserved while the remote client owns the queue position.
+pub(crate) async fn await_upload<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hash: Ed2kFileHash,
+) -> Result<()> {
     send(stream, START_UPLOAD, hash.to_vec()).await?;
-    for _ in 0..=4 {
+    for _ in 0..=128 {
         let packet = read_limited(stream, 12).await?;
-        match (packet.protocol, packet.opcode, packet.payload.len()) {
-            (PROTOCOL_EDONKEY, ACCEPT_UPLOAD, 0) => return Ok(available),
-            (PROTOCOL_EMULE, QUEUE_RANKING, 12) => continue,
+        match (packet.protocol, packet.opcode, packet.payload.as_slice()) {
+            (PROTOCOL_EDONKEY, ACCEPT_UPLOAD, []) => return Ok(()),
+            (PROTOCOL_EMULE, QUEUE_RANKING, [lo, hi, rest @ ..])
+                if rest.len() == 10 && (*lo != 0 || *hi != 0) =>
+            {
+                continue;
+            }
             _ => return Err(TransferError::UnexpectedOpcode(packet.opcode)),
         }
     }
-    Err(invalid("peer did not accept upload"))
+    Err(invalid("too many queue updates"))
 }
 
 pub(crate) async fn cancel<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<()> {
@@ -134,11 +152,63 @@ pub(crate) async fn begin_upload<S: AsyncRead + AsyncWrite + Unpin>(
         send(stream, FILE_STATUS, body).await?;
         start = read_limited(stream, 16).await?;
     }
+    if start.protocol == PROTOCOL_EDONKEY
+        && start.opcode == HASHSET_REQUEST
+        && start.payload == hash
+    {
+        let parts = uploads
+            .part_hashes(&hash)
+            .await
+            .ok_or_else(|| invalid("no indexed hashset"))?;
+        send(stream, HASHSET_ANSWER, hashes::encode(hash, &parts)).await?;
+        start = read_limited(stream, 16).await?;
+    }
     if start.protocol != PROTOCOL_EDONKEY || start.opcode != START_UPLOAD || start.payload != hash {
         return Err(invalid("expected upload start for selected file"));
     }
-    send(stream, ACCEPT_UPLOAD, vec![]).await?;
     Ok(hash)
+}
+
+pub(crate) async fn grant_upload<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    uploads: &UploadService,
+    peer: Option<&str>,
+    hash: Ed2kFileHash,
+) -> Result<crate::upload::queue::Ticket> {
+    let mut ticket = uploads
+        .enqueue(peer, hash)
+        .ok_or_else(|| invalid("duplicate or full upload queue"))?;
+    loop {
+        let rank = ticket.rank();
+        if rank == 0 {
+            send(stream, ACCEPT_UPLOAD, Vec::new()).await?;
+            return Ok(ticket);
+        }
+        let mut body = vec![0; 12];
+        body[..2].copy_from_slice(&rank.to_le_bytes());
+        if let Err(err) = write_packet(
+            stream,
+            &TransferPacket::new(PROTOCOL_EMULE, QUEUE_RANKING, body)?,
+        )
+        .await
+        {
+            ticket.disconnected();
+            return Err(err);
+        }
+        // Until acceptance the peer may disconnect or cancel, but it
+        // cannot send blocks. Dropping the ticket removes it from the FIFO.
+        tokio::select! {
+            biased;
+            result = stream.read_u8() => {
+                if let Err(err)=result {
+                    ticket.disconnected();
+                    return Err(err.into());
+                }
+                return Err(invalid("peer cancelled or sent early data"));
+            },
+            _ = ticket.changed() => {}
+        }
+    }
 }
 
 pub(crate) async fn next_request<S: AsyncRead + Unpin>(
