@@ -1,5 +1,8 @@
 #[derive(Debug)]
 pub enum DownloadStoreError {
+    ForeignMetadata {
+        path: std::path::PathBuf,
+    },
     EnsureDir {
         path: std::path::PathBuf,
         source: std::io::Error,
@@ -42,6 +45,11 @@ pub enum DownloadStoreError {
 impl std::fmt::Display for DownloadStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ForeignMetadata { path } => write!(
+                f,
+                "refusing to modify non-native metadata at {}",
+                path.display()
+            ),
             Self::EnsureDir { path, source } => {
                 write!(
                     f,
@@ -88,6 +96,7 @@ impl std::fmt::Display for DownloadStoreError {
 impl std::error::Error for DownloadStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::ForeignMetadata { .. } => None,
             Self::EnsureDir { source, .. } => Some(source),
             Self::ReadDir { source, .. } => Some(source),
             Self::ReadFile { source, .. } => Some(source),

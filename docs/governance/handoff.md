@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — Start legacy storage on `feature/imule-legacy-storage` from merged PRs #78 and #77.
+  - Use one authoritative writer per directory. Native JSON remains active. The iMule readers and writers are in-memory APIs for normal binary part and known records. No in-place conversion or active legacy resume.
+  - Preserve supported tag bytes, translate gap ends and validate supplied hashsets. Protect binary metadata from JSON fallback, quarantine and replacement. Use a separate native known-file index when a foreign primary exists.
+  - Local formatting, Clippy with warnings denied, 268 tests and offline KAD smoke passed. Synthetic fixtures cover both header pairs, truncation, range edits, mixed backups and startup preservation.
+  - Next, test recovery from primary and backup copies, reconcile payload length and rehash completed parts before enabling a compatibility mode.
+
 - 2026-12-16 — KAD corrections for iMule 2.3.1.5 and 2.3.3.4 on `feature/transfer-integrity-sam`.
   - Supersede the TCP budget below with 10,240 bytes including encryption. Retain 8,192 for forwarding. Send whole records across bounded pages and count only successful sends.
   - Match one logical search, accept distinct rows for up to 15 seconds after the first page within the original deadline and cap packets, bytes and rows. Empty first replies close the request.

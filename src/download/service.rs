@@ -533,6 +533,7 @@ pub async fn start_service(
     tokio::task::JoinHandle<Result<()>>,
 )> {
     ensure_dirs(&cfg).await?;
+    let known_met_path = super::store::native_known_path(&cfg.known_met_path).await?;
     let recovered = scan_recoverable_downloads(&cfg.download_dir).await?;
     let recovered_count = recovered.len();
     let (tx, rx) = mpsc::channel(128);
@@ -557,7 +558,7 @@ pub async fn start_service(
         recovered,
         cfg.download_dir.clone(),
         cfg.incoming_dir.clone(),
-        cfg.known_met_path.clone(),
+        known_met_path,
     ));
     Ok((DownloadServiceHandle { tx }, status_rx, join))
 }
@@ -1526,6 +1527,7 @@ async fn delete_download(
             .ok_or(DownloadError::NotFound(part_number))?;
         (d.met_path.clone(), d.part_path.clone())
     };
+    super::store::check_native_part(&met_path).await?;
     if met_path.exists() {
         tokio::fs::remove_file(&met_path).await.map_err(|source| {
             DownloadStoreError::WriteFile {
@@ -1843,6 +1845,7 @@ async fn delete_download_metadata_only(
     let Some(d) = downloads.get(&part_number) else {
         return Ok(false);
     };
+    super::store::check_native_part(&d.met_path).await?;
     if d.met_path.exists() {
         tokio::fs::remove_file(&d.met_path)
             .await
@@ -2989,6 +2992,44 @@ mod tests {
         handle.shutdown().await.expect("shutdown");
         join.await.expect("join").expect("svc");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_binary_metadata_payload_and_seeds() {
+        use crate::download::legacy::{Record, encode_part};
+        let root = temp_dir("startup-legacy");
+        let cfg = DownloadServiceConfig::from_data_dir(&root);
+        std::fs::create_dir_all(&cfg.download_dir).unwrap();
+        let record = Record::new(
+            42,
+            [7; 16],
+            "example",
+            16,
+            &[ByteRange { start: 8, end: 15 }],
+        )
+        .unwrap();
+        let bytes = encode_part(&record).unwrap();
+        let originals = [
+            (cfg.known_met_path.clone(), vec![0x0e, 0, 0, 0, 0]),
+            (cfg.download_dir.join("001.part.met"), bytes.clone()),
+            (cfg.download_dir.join("001.part.met.bak"), bytes),
+            (cfg.download_dir.join("001.part"), vec![65; 8]),
+            (cfg.download_dir.join("001.part.met.seeds"), vec![0; 387]),
+        ];
+        for (path, data) in &originals {
+            std::fs::write(path, data).unwrap();
+        }
+        let (handle, status, join) = start_service(cfg.clone()).await.unwrap();
+        handle.ping().await.unwrap();
+        assert_eq!(status.borrow().recovered_on_start, 0);
+        handle.shutdown().await.unwrap();
+        join.await.unwrap().unwrap();
+        for (path, data) in &originals {
+            assert_eq!(std::fs::read(path).unwrap(), *data);
+        }
+        assert_eq!(std::fs::read_dir(&cfg.download_dir).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 use crate::kad::md4::Md4;
 use std::io::{self, Read};
 
-const PART_SIZE: usize = 9_728_000;
+pub(super) const PART_SIZE: usize = 9_728_000;
 
 /// Hash a stream with bounded memory, including the trailing empty part for
 /// exact multiples of PART_SIZE. A shorter single part uses its own digest.

@@ -110,11 +110,87 @@ pub async fn allocate_next_part_number(download_dir: &Path) -> Result<u16> {
     })
 }
 
+// Inspect a bounded prefix before JSON parsing, fallback, quarantine or replacement.
+// Neither the extension nor a JSON version field identifies a native file.
+async fn native_present(path: &Path) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let io = |source| DownloadStoreError::ReadFile {
+        path: path.to_owned(),
+        source,
+    };
+    let foreign = || DownloadStoreError::ForeignMetadata {
+        path: path.to_owned(),
+    };
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io(e)),
+    };
+    if !meta.is_file() {
+        return Err(foreign());
+    }
+    let mut file = tokio::fs::File::open(path).await.map_err(io)?.take(4096);
+    let mut buf = [0; 512];
+    loop {
+        let n = file.read(&mut buf).await.map_err(io)?;
+        if n == 0 {
+            return Err(foreign());
+        }
+        if let Some(b) = buf[..n].iter().find(|b| !b.is_ascii_whitespace()) {
+            return match b {
+                b'{' | b'[' => Ok(true),
+                _ => Err(foreign()),
+            };
+        }
+    }
+}
+
+// A legacy primary with a stale JSON backup (or the reverse) must never
+// enter the active queue. Completion and cancellation delete both files.
+pub(super) async fn check_native_part(path: &Path) -> Result<()> {
+    native_present(path).await?;
+    native_present(&backup_path(path)).await?;
+    native_present(&tmp_path(path)).await?;
+    Ok(())
+}
+
+pub(super) async fn native_known_path(path: &Path) -> Result<PathBuf> {
+    let mut alternate = path.as_os_str().to_owned();
+    alternate.push(".json");
+    let alternate = PathBuf::from(alternate);
+    match native_present(path).await {
+        Ok(true) => return Ok(path.to_owned()),
+        Ok(false) => {
+            if !native_present(&alternate).await? {
+                return Ok(path.to_owned());
+            }
+        }
+        Err(DownloadStoreError::ForeignMetadata { .. }) => {
+            native_present(&alternate).await?;
+        }
+        Err(e) => return Err(e),
+    }
+    tracing::warn!(path=%alternate.display(), "using separate native known-file index");
+    Ok(alternate)
+}
+
 pub async fn save_part_met(path: &Path, met: &PartMet) -> Result<()> {
+    check_native_part(path).await?;
     let bytes = serde_json::to_vec_pretty(met)
         .map_err(|source| DownloadStoreError::Serialize { source })?;
 
-    if path.exists() {
+    // Do not replace the last good backup with a malformed JSON primary.
+    let copy_primary = match load_part_met(path).await {
+        Ok(_) => true,
+        Err(DownloadStoreError::ParseMet { .. }) => false,
+        Err(DownloadStoreError::ReadFile { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            false
+        }
+        Err(err) => return Err(err),
+    };
+    if copy_primary {
         let bak = backup_path(path);
         tokio::fs::copy(path, &bak)
             .await
@@ -143,6 +219,7 @@ pub async fn save_part_met(path: &Path, met: &PartMet) -> Result<()> {
 }
 
 pub async fn load_part_met_with_fallback(path: &Path) -> Result<(PartMet, LoadedMetSource)> {
+    check_native_part(path).await?;
     match load_part_met(path).await {
         Ok(met) => Ok((met, LoadedMetSource::Primary)),
         Err(primary_err) => {
@@ -201,7 +278,7 @@ pub async fn scan_recoverable_downloads(download_dir: &Path) -> Result<Vec<Recov
 }
 
 pub async fn load_known_met_entries(path: &Path) -> Result<Vec<KnownMetEntry>> {
-    if !path.exists() {
+    if !native_present(path).await? {
         return Ok(Vec::new());
     }
     let bytes = tokio::fs::read(path)
@@ -233,6 +310,8 @@ pub async fn append_known_met_entry(path: &Path, entry: KnownMetEntry) -> Result
 }
 
 async fn save_known_met_entries(path: &Path, entries: &[KnownMetEntry]) -> Result<()> {
+    native_present(path).await?;
+    native_present(&tmp_path(path)).await?;
     let bytes = serde_json::to_vec_pretty(entries)
         .map_err(|source| DownloadStoreError::Serialize { source })?;
     let tmp = tmp_path(path);
@@ -261,9 +340,11 @@ fn is_primary_part_met_file(path: &Path) -> bool {
 
 fn parse_part_number(path: &Path) -> Option<u16> {
     let name = path.file_name()?.to_str()?;
-    let stem = name
-        .strip_suffix(".part.met")
-        .or_else(|| name.strip_suffix(".part"))?;
+    // A backup, seed file or interrupted save still owns its slot.
+    let (stem, suffix) = name.split_once(".part")?;
+    if !suffix.is_empty() && suffix != ".met" && !suffix.starts_with(".met.") {
+        return None;
+    }
     if !stem.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -342,6 +423,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_store_refuses_mixed_primaries_backups_and_temp_files() {
+        let root = temp_dir("mixed");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("001.part.met");
+        let bak = backup_path(&path);
+        let tmp = tmp_path(&path);
+        let met = sample_met(1);
+        let json = serde_json::to_vec(&met).unwrap();
+        for foreign in [&path, &bak, &tmp] {
+            for candidate in [&path, &bak, &tmp] {
+                std::fs::write(candidate, &json).unwrap();
+            }
+            let raw = [0xe0, 1, 2, 3];
+            std::fs::write(foreign, raw).unwrap();
+            assert!(scan_recoverable_downloads(&root).await.unwrap().is_empty());
+            assert!(matches!(
+                save_part_met(&path, &met).await,
+                Err(DownloadStoreError::ForeignMetadata { .. })
+            ));
+            assert_eq!(std::fs::read(foreign).unwrap(), raw);
+        }
+        std::fs::write(root.join("002.part.met.bak"), [0xe2]).unwrap();
+        std::fs::write(root.join("003.part.met.seeds"), [42]).unwrap();
+        assert_eq!(allocate_next_part_number(&root).await.unwrap(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn known_index_keeps_foreign_primary_and_reuses_native_sibling() {
+        let root = temp_dir("mixed-known");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("known.met");
+        let alt = root.join("known.met.json");
+        let bytes = [0x0f, 0, 0, 0, 0];
+        std::fs::write(&path, bytes).unwrap();
+        let entry = KnownMetEntry {
+            file_name: "a".into(),
+            file_size: 10,
+            file_hash_md4_hex: "00".repeat(16),
+            completed_unix_secs: 42,
+        };
+        assert!(append_known_met_entry(&path, entry.clone()).await.is_err());
+        let selected = native_known_path(&path).await.unwrap();
+        assert_eq!(selected, alt);
+        append_known_met_entry(&selected, entry.clone())
+            .await
+            .unwrap();
+        assert_eq!(load_known_met_entries(&alt).await.unwrap(), [entry]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(native_known_path(&path).await.unwrap(), alt);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn save_and_load_part_met_roundtrip() {
         let root = temp_dir("roundtrip");
         tokio::fs::create_dir_all(&root).await.expect("mkdir");
@@ -372,6 +508,8 @@ mod tests {
         let (loaded, src) = load_part_met_with_fallback(&path).await.expect("load");
         assert_eq!(src, LoadedMetSource::Backup);
         assert_eq!(loaded.part_number, 2);
+        save_part_met(&path, &loaded).await.unwrap();
+        assert_eq!(load_part_met(&bak).await.unwrap(), met);
 
         let _ = std::fs::remove_dir_all(root);
     }

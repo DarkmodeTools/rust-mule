@@ -6,22 +6,25 @@
 
 At the reviewed commit, Rust-Mule handled a SAM 3.0 stream accept and a datagram exchange on loopback. It then sent a block request on a new stream. Both iMule versions require a peer greeting first. KAD also advertised inconsistent capabilities and lost valid search results. Neither client could read the other’s incomplete download metadata.
 
-**Keep existing iMule directories separate.** Rust-Mule skips binary part metadata and can rename a valid binary `known.met` to `known.met.corrupt.<timestamp>`. Both behaviors were reproduced with disposable files. The rename preserves bytes but removes the file from the path iMule expects. No personal data files were used.
+**Keep existing iMule directories separate.** At the reviewed revision, Rust-Mule skipped binary part metadata and could rename a valid binary `known.met` to `known.met.corrupt.<timestamp>`. Both behaviors were reproduced with disposable files. The rename preserves bytes but removes the file from the path iMule expects. No personal data files were used.
+
+**Implementation update** — PR #77 merged after CI passed. The loopback 12+1 search recovered all 13 sources with one match and zero unmatched replies. The previous result was 12 sources with one unmatched reply. The [storage policy](../10_architecture/STORAGE_COMPATIBILITY_POLICY.md) describes native file protection and the first binary readers and writers. Cross-client resume still needs verification.
 
 ## Work checklist
 
 The numbers refer to the findings below. The first group concerns the KAD changes in PR #77. The remaining groups cover the broader compatibility goal.
 
-### Before merging PR #77
+### KAD changes in PR #77
 
 - [x] Limit each complete KAD datagram to 10,240 bytes or the smaller local limit. Test 12 and 13 source records with and without obfuscation (1).
 - [x] Accept and emit multiple result packets for one query. Recover all 13 distinct sources in the 12+1 example and reject duplicates, unrelated replies and expired responses (2).
 - [x] Advertise the stream destination in bootstrap replies. Check HELLO version, ACK identity and receiver key together. Exclude unverified contacts from ordinary referrals (3–4).
-- [ ] Run CI and compare the before and after KAD baselines with `scripts/test/kad_phase0_baseline.sh`. Record overdue, matched, unmatched and expired request counts and explain any drift.
+- [ ] Repeat the loopback baseline comparison on live I2P with `scripts/test/kad_phase0_baseline.sh`. Record overdue, matched, unmatched and expired request counts and explain any drift.
 
 ### Protect and resume existing downloads
 
-- [ ] Detect legacy files before writing or quarantining anything. Keep native JSON separate and verify that startup leaves original files byte-identical (9).
+- [x] Check for foreign metadata before native writes or quarantine. Verify that startup leaves binary originals byte-identical (9).
+- [x] Round-trip normal binary part and known records in memory. Preserve supported tags when editing gaps (9).
 - [ ] Import and export binary metadata using copies. Restore missing ranges and backup state, retain source seeds and preserve unsupported data (9).
 - [ ] Validate part hashsets, reopen corrupted ranges and verify the final eD2k ID before publication (10).
 - [ ] Read versioned nodes files and bootstrap variants from both clients. Retain v2 round-trip coverage (11).
