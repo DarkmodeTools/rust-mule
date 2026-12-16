@@ -43,15 +43,6 @@ pub(super) async fn handle_inbound_impl(
         false
     };
 
-    // Update liveness + (if known) sender UDP key.
-    svc.routing.update_sender_keys_by_dest(
-        &from_dest_b64,
-        now,
-        decrypted.sender_verify_key,
-        crypto.my_dest_hash,
-        valid_receiver_key,
-    );
-
     let pkt = match KadPacket::decode(&decrypted.payload) {
         Ok(p) => p,
         Err(err) => {
@@ -115,6 +106,60 @@ pub(super) async fn handle_inbound_impl(
         );
         return Ok(());
     }
+
+    // A packet carrying a node ID must pass the ownership checks before
+    // it can refresh keys, liveness or HELLO state for this destination.
+    let refresh_sender = |routing: &mut RoutingTable| {
+        routing.update_sender_keys_by_dest(
+            &from_dest_b64,
+            now,
+            decrypted.sender_verify_key,
+            crypto.my_dest_hash,
+            valid_receiver_key,
+        );
+    };
+    if !matches!(
+        pkt.opcode,
+        KADEMLIA2_BOOTSTRAP_RES | KADEMLIA2_HELLO_REQ | KADEMLIA2_HELLO_RES | KADEMLIA2_REQ
+    ) {
+        refresh_sender(&mut svc.routing);
+    }
+    let learn_sender = |svc: &mut KadService, id: KadId, kad_version: u8| {
+        let Some(udp_dest) = from_dest_raw.as_deref().and_then(|raw| raw.try_into().ok()) else {
+            return false;
+        };
+        let node = ImuleNode {
+            kad_version,
+            client_id: id.0,
+            udp_dest,
+            udp_key: decrypted.sender_verify_key,
+            udp_key_ip: if decrypted.sender_verify_key == 0 {
+                0
+            } else {
+                crypto.my_dest_hash
+            },
+            verified: valid_receiver_key,
+        };
+        if !svc.routing.upsert(node, now).accepted() {
+            return false;
+        }
+        svc.routing.mark_seen_by_dest(&from_dest_b64, now);
+        enforce_routing_capacity(svc, cfg, now);
+        true
+    };
+    let learn_hello = |svc: &mut KadService, hello: &crate::kad::wire::Kad2Hello| {
+        if learn_sender(svc, hello.node_id, hello.kad_version) {
+            svc.routing.mark_received_hello_by_dest(&from_dest_b64, now);
+            if let Some(agent) = &hello.agent
+                && let Some(st) = svc.routing.get_mut_by_dest(&from_dest_b64)
+                && st.peer_agent.is_none()
+            {
+                st.peer_agent = Some(agent.clone());
+                tracing::debug!(from = %crate::i2p::b64::short(&from_dest_b64), agent = %agent,
+                    "learned peer agent from Kad2 HELLO");
+            }
+        }
+    };
 
     match pkt.opcode {
         KADEMLIA_HELLO_REQ_DEPRECATED => {
@@ -183,36 +228,9 @@ pub(super) async fn handle_inbound_impl(
                 svc.stats_window.bootstrap_contacts += res.contacts.len() as u64;
 
                 let before = svc.routing.len();
-                // Sender itself.
-                if let Some(raw) = &from_dest_raw
-                    && raw.len() == I2P_DEST_LEN
-                {
-                    let mut udp_dest = [0u8; I2P_DEST_LEN];
-                    udp_dest.copy_from_slice(raw);
-                    let _ = svc.routing.upsert(
-                        ImuleNode {
-                            kad_version: res.sender_kad_version,
-                            client_id: res.sender_id.0,
-                            udp_dest,
-                            udp_key: if decrypted.was_obfuscated {
-                                decrypted.sender_verify_key
-                            } else {
-                                0
-                            },
-                            udp_key_ip: if decrypted.was_obfuscated {
-                                crypto.my_dest_hash
-                            } else {
-                                0
-                            },
-                            verified: valid_receiver_key,
-                        },
-                        now,
-                    );
-                    enforce_routing_capacity(svc, cfg, now);
-                }
-                svc.routing.mark_seen_by_dest(&from_dest_b64, now);
-                if let Err(err) =
-                    maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
+                if learn_sender(svc, res.sender_id, res.sender_kad_version)
+                    && let Err(err) =
+                        maybe_hello_on_inbound(svc, sock, crypto, cfg, &from_dest_b64, now).await
                 {
                     tracing::debug!(
                         error = %err,
@@ -260,45 +278,7 @@ pub(super) async fn handle_inbound_impl(
                 }
             };
 
-            if let Some(raw) = &from_dest_raw
-                && raw.len() == I2P_DEST_LEN
-            {
-                let mut udp_dest = [0u8; I2P_DEST_LEN];
-                udp_dest.copy_from_slice(raw);
-                let _ = svc.routing.upsert(
-                    ImuleNode {
-                        kad_version: hello.kad_version,
-                        client_id: hello.node_id.0,
-                        udp_dest,
-                        udp_key: if decrypted.was_obfuscated {
-                            decrypted.sender_verify_key
-                        } else {
-                            0
-                        },
-                        udp_key_ip: if decrypted.was_obfuscated {
-                            crypto.my_dest_hash
-                        } else {
-                            0
-                        },
-                        verified: valid_receiver_key,
-                    },
-                    now,
-                );
-                enforce_routing_capacity(svc, cfg, now);
-            }
-            svc.routing.mark_received_hello_by_dest(&from_dest_b64, now);
-
-            if let Some(agent) = &hello.agent
-                && let Some(st) = svc.routing.get_mut_by_dest(&from_dest_b64)
-                && st.peer_agent.is_none()
-            {
-                st.peer_agent = Some(agent.clone());
-                tracing::debug!(
-                    from = %crate::i2p::b64::short(&from_dest_b64),
-                    agent = %agent,
-                    "learned peer agent from Kad2 HELLO_REQ"
-                );
-            }
+            learn_hello(svc, &hello);
 
             let receiver_verify_key = decrypted.sender_verify_key;
             let sender_verify_key = udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
@@ -349,45 +329,7 @@ pub(super) async fn handle_inbound_impl(
                 }
             };
 
-            if let Some(raw) = &from_dest_raw
-                && raw.len() == I2P_DEST_LEN
-            {
-                let mut udp_dest = [0u8; I2P_DEST_LEN];
-                udp_dest.copy_from_slice(raw);
-                let _ = svc.routing.upsert(
-                    ImuleNode {
-                        kad_version: hello.kad_version,
-                        client_id: hello.node_id.0,
-                        udp_dest,
-                        udp_key: if decrypted.was_obfuscated {
-                            decrypted.sender_verify_key
-                        } else {
-                            0
-                        },
-                        udp_key_ip: if decrypted.was_obfuscated {
-                            crypto.my_dest_hash
-                        } else {
-                            0
-                        },
-                        verified: valid_receiver_key,
-                    },
-                    now,
-                );
-                enforce_routing_capacity(svc, cfg, now);
-            }
-            svc.routing.mark_received_hello_by_dest(&from_dest_b64, now);
-
-            if let Some(agent) = &hello.agent
-                && let Some(st) = svc.routing.get_mut_by_dest(&from_dest_b64)
-                && st.peer_agent.is_none()
-            {
-                st.peer_agent = Some(agent.clone());
-                tracing::debug!(
-                    from = %crate::i2p::b64::short(&from_dest_b64),
-                    agent = %agent,
-                    "learned peer agent from Kad2 HELLO_RES"
-                );
-            }
+            learn_hello(svc, &hello);
 
             let misc = hello.tags.get(&TAG_KADMISCOPTIONS).copied().unwrap_or(0) as u8;
             let wants_ack = (misc & 0x04) != 0;
@@ -454,34 +396,10 @@ pub(super) async fn handle_inbound_impl(
 
             // If this peer included its sender ID (iMule-style), learn it even if we haven't
             // seen a HELLO yet. This helps the routing table grow when peers initiate contact.
-            if let (Some(sender_id), Some(raw)) = (req.sender_id, &from_dest_raw)
-                && raw.len() == I2P_DEST_LEN
-            {
+            if let Some(sender_id) = req.sender_id {
                 let before = svc.routing.len();
-                let mut udp_dest = [0u8; I2P_DEST_LEN];
-                udp_dest.copy_from_slice(raw);
-                let _ = svc.routing.upsert(
-                    ImuleNode {
-                        // We only know it's Kad2 because it's using Kad2 opcodes. Use a conservative
-                        // minimum so we can query it; HELLO/BOOTSTRAP will refine this later.
-                        kad_version: 6,
-                        client_id: sender_id.0,
-                        udp_dest,
-                        udp_key: if decrypted.was_obfuscated {
-                            decrypted.sender_verify_key
-                        } else {
-                            0
-                        },
-                        udp_key_ip: if decrypted.was_obfuscated {
-                            crypto.my_dest_hash
-                        } else {
-                            0
-                        },
-                        verified: valid_receiver_key,
-                    },
-                    now,
-                );
-                enforce_routing_capacity(svc, cfg, now);
+                // HELLO or BOOTSTRAP can refine this conservative Kad2 version.
+                learn_sender(svc, sender_id, 6);
                 let inserted = svc.routing.len().saturating_sub(before);
                 if inserted > 0 {
                     svc.stats_window.new_nodes += inserted as u64;
@@ -492,8 +410,9 @@ pub(super) async fn handle_inbound_impl(
                         "learned new node from inbound KAD2 REQ sender_id"
                     );
                 }
+            } else {
+                refresh_sender(&mut svc.routing);
             }
-            svc.routing.mark_seen_by_dest(&from_dest_b64, now);
 
             let max = (req.requested_contacts as usize).min(32);
             let contacts = svc.routing.closest_to(req.target, max, from_hash);
@@ -553,7 +472,7 @@ pub(super) async fn handle_inbound_impl(
             };
             let target = res.target;
             let contacts = res.contacts;
-            let contact_ids = contacts.iter().map(|c| c.node_id).collect::<Vec<_>>();
+            let mut contact_ids = Vec::with_capacity(contacts.len());
             tracing::trace!(from = %from_dest_b64, contacts = contacts.len(), "got KAD2 RES");
             svc.pending_reqs.remove(&from_dest_b64);
             svc.stats_window.recv_ress += 1;
@@ -571,6 +490,7 @@ pub(super) async fn handle_inbound_impl(
             let mut total = 0usize;
             let mut inserted = 0usize;
             let mut updated = 0usize;
+            let mut ignored_conflict = 0usize;
             let mut ignored_zero = 0usize;
             let mut ignored_self = 0usize;
             let mut already_id = 0usize;
@@ -598,20 +518,14 @@ pub(super) async fn handle_inbound_impl(
                         dest_mismatch += 1;
                     }
                 }
-                let outcome = svc.routing.upsert(
-                    ImuleNode {
-                        kad_version: node.kad_version,
-                        client_id: node.client_id,
-                        udp_dest: node.udp_dest,
-                        udp_key: node.udp_key,
-                        udp_key_ip: node.udp_key_ip,
-                        verified: node.verified,
-                    },
-                    now,
-                );
+                let outcome = svc.routing.upsert(node, now);
+                if outcome.accepted() {
+                    contact_ids.push(id);
+                }
                 match outcome {
                     crate::kad::routing::UpsertOutcome::Inserted => inserted += 1,
                     crate::kad::routing::UpsertOutcome::Updated => updated += 1,
+                    crate::kad::routing::UpsertOutcome::IgnoredConflict => ignored_conflict += 1,
                     crate::kad::routing::UpsertOutcome::IgnoredZeroId => ignored_zero += 1,
                     crate::kad::routing::UpsertOutcome::IgnoredSelf => ignored_self += 1,
                 }
@@ -631,6 +545,7 @@ pub(super) async fn handle_inbound_impl(
                 total,
                 inserted,
                 updated,
+                ignored_conflict,
                 ignored_zero,
                 ignored_self,
                 already_id,

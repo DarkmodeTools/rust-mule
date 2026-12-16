@@ -17,6 +17,113 @@ fn make_node(id_byte: u8, kad_version: u8) -> ImuleNode {
     }
 }
 
+#[tokio::test]
+async fn refused_hello_does_not_refresh_another_destination_owner() {
+    let (_tx, rx) = mpsc::channel(1);
+    let my_id = KadId([9; 16]);
+    let mut svc = KadService::new(my_id, rx);
+    let mut owner = make_node(1, 8);
+    owner.udp_key = 42;
+    owner.udp_key_ip = 88;
+    let dest = owner.udp_dest_b64();
+    let now = Instant::now();
+    svc.routing.upsert(owner.clone(), now);
+    svc.routing.mark_failure_by_dest(&dest);
+    let local = std::net::Ipv4Addr::LOCALHOST.into();
+    let mut sock = SamKadSocket::UdpForward(
+        crate::i2p::sam::SamDatagramSocket::bind_for_forwarding("routing-test", local, 0, local, 0)
+            .await
+            .unwrap(),
+    );
+    let crypto = KadServiceCrypto {
+        my_kad_id: my_id,
+        my_dest_hash: 88,
+        udp_key_secret: 77,
+        my_dest: [9; I2P_DEST_LEN],
+        my_transfer_dest: [10; I2P_DEST_LEN],
+    };
+    let cfg = KadServiceConfig::default();
+    // Exercise both a conflicting claim and a legitimate refresh through
+    // the actual response handler, including the sender-key learning path.
+    for (claimant, key) in [(make_node(2, 8), 99), (owner.clone(), 42)] {
+        let id = KadId(claimant.client_id);
+        let hello = encode_kad2_hello(8, id, &owner.udp_dest);
+        let packet = KadPacket::encode(KADEMLIA2_HELLO_RES, &hello);
+        let payload = udp_crypto::encrypt_kad_packet(&packet, my_id, 0, key).unwrap();
+        track_outgoing_request(&mut svc, &dest, KADEMLIA2_HELLO_REQ, now, None);
+        handle_inbound(&mut svc, &mut sock, dest.clone(), payload, crypto, &cfg)
+            .await
+            .unwrap();
+        let state = svc.routing.get_by_dest(&dest).unwrap();
+        assert_eq!(state.node.client_id, owner.client_id);
+        assert_eq!((state.node.udp_key, state.node.udp_key_ip), (42, 88));
+        let accepted = claimant.client_id == owner.client_id;
+        assert_eq!(state.received_hello, accepted);
+        assert_eq!(state.peer_agent.is_some(), accepted);
+        assert_eq!(state.last_inbound.is_some(), accepted);
+        assert_eq!(state.failures, u32::from(!accepted));
+    }
+    assert_eq!(svc.stats_window.recv_hello_ress, 2);
+}
+
+#[tokio::test]
+async fn persisted_snapshot_keeps_current_owner_after_move_and_reload() {
+    let (_tx, rx) = mpsc::channel(1);
+    let my_id = KadId([0; 16]);
+    let mut svc = KadService::new(my_id, rx);
+    let now = Instant::now();
+    let mut original = make_node(1, 7);
+    original.verified = false;
+    original.udp_key = 101;
+    original.udp_key_ip = 202;
+    let mut displaced = make_node(2, 7);
+    displaced.verified = false;
+    displaced.udp_key = 303;
+    let seed = make_node(3, 8);
+    let mut moved = make_node(1, 8);
+    moved.udp_dest = displaced.udp_dest;
+    svc.routing.upsert(original.clone(), now);
+    svc.routing.upsert(displaced.clone(), now);
+    svc.routing.upsert(moved.clone(), now);
+
+    let dir = std::env::temp_dir().join(format!(
+        "rust-mule-snapshot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("nodes.dat");
+    crate::nodes::imule::persist_nodes_dat_v2(
+        &path,
+        &[original.clone(), displaced.clone(), seed.clone()],
+    )
+    .await
+    .unwrap();
+    persist_snapshot(&svc, &path, 10).await;
+    let saved = crate::nodes::imule::nodes_dat_contacts(&path)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    let restored = RoutingTable::from_nodes(my_id, saved);
+    assert_eq!(restored.len(), 2);
+    assert!(restored.get_by_dest(&original.udp_dest_b64()).is_none());
+    assert!(!restored.contains_id(KadId(displaced.client_id)));
+    let current = restored.get_by_dest(&moved.udp_dest_b64()).unwrap();
+    assert_eq!(current.node.client_id, moved.client_id);
+    assert_eq!((current.node.udp_key, current.node.udp_key_ip), (0, 0));
+    assert!(restored.contains_id(KadId(seed.client_id)));
+
+    persist_snapshot(&svc, &path, 1).await;
+    let limited = crate::nodes::imule::nodes_dat_contacts(&path)
+        .await
+        .unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].client_id, moved.client_id);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn closest_peers_with_fallback_keeps_distance_order() {
     let (_tx, rx) = mpsc::channel(1);

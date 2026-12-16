@@ -5,6 +5,13 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — SAM TCP datagram cancellation and KAD routing consistency on `feature/transfer-integrity-sam`.
+  - Retain partial headers, binary payloads, oversized-frame discard counts and pending PONG writes on the socket. Control replies now share the same frame reader. A missing or invalid datagram size triggers the existing reconnect path.
+  - Resolve ID and destination conflicts before changing either routing index. Report refused claims separately and keep prior keys and health out of accepted moves. A refused HELLO leaves the owner's metadata unchanged.
+  - Use routing ownership checks when combining bootstrap discoveries and saved contacts. Keep current routes first and fill unused snapshot capacity with unrelated seeds.
+  - Four regressions reproduced before the fixes. Local verification passed with Rust 1.95.0, formatting, Clippy with warnings denied, 240 tests from a clean build and the offline KAD smoke test. SAM tests used loopback sockets.
+  - Next, check bootstrap-to-service handoff and restarts with a live SAM bridge. Review lookup response correlation separately.
+
 - 2026-12-15 — Pinned the UI smoke job to Ubuntu 24.04 on `feature/transfer-integrity-sam`.
   - Both the base and transfer commits failed during Chromium installation on Ubuntu 26.04 with Playwright 1.58.2. Keep all smoke checks enabled. Revisit the runner pin when upgrading Playwright.
   - Rust quality passed in CI. The local fixture generator matched independent OpenSSL calculations for ten file lengths. Check the next branch run for UI and release builds.
