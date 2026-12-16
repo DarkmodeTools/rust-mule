@@ -1,0 +1,198 @@
+//! One bounded iMule session per SAM stream, with one selected file.
+//! The caller supplies an absolute timeout for each negotiation.
+mod hello;
+use super::*;
+use crate::download::hash::PART_SIZE;
+use crate::upload::UploadService;
+pub(crate) use hello::Identity;
+
+const HELLO: u8 = 0x29;
+const HELLO_ANSWER: u8 = 0x30;
+const NOT_FOUND: u8 = 0x2c;
+const REQUEST_NAME: u8 = 0x3b;
+const NAME_ANSWER: u8 = 0x3c;
+const SET_FILE: u8 = 0x33;
+const FILE_STATUS: u8 = 0x34;
+const START_UPLOAD: u8 = 0x37;
+const ACCEPT_UPLOAD: u8 = 0x38;
+const CANCEL: u8 = 0x39;
+const QUEUE_RANKING: u8 = 0x47;
+const MAX_CONTROL: usize = 8192;
+
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, opcode: u8, payload: Vec<u8>) -> Result<()> {
+    let packet = TransferPacket::new(PROTOCOL_EDONKEY, opcode, payload)?;
+    write_packet(stream, &packet).await
+}
+
+async fn expect<S: AsyncRead + Unpin>(stream: &mut S, opcode: u8) -> Result<Vec<u8>> {
+    let packet = read_limited(stream, MAX_CONTROL).await?;
+    if packet.protocol != PROTOCOL_EDONKEY {
+        return Err(TransferError::UnsupportedProtocol(packet.protocol));
+    }
+    if packet.opcode != opcode {
+        return Err(TransferError::UnexpectedOpcode(packet.opcode));
+    }
+    Ok(packet.payload)
+}
+
+pub(crate) struct Availability(Vec<u8>);
+
+impl Availability {
+    pub(crate) fn covers(&self, block: BlockRange) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        let mut parts = block.start / PART_SIZE as u64..=block.end / PART_SIZE as u64;
+        parts.all(|part| {
+            self.0
+                .get((part / 8) as usize)
+                .is_some_and(|b| b & (1 << (part % 8)) != 0)
+        })
+    }
+}
+
+fn status(body: &[u8], hash: Ed2kFileHash, size: u64) -> Result<Availability> {
+    if body.len() < 24 || body[..16] != hash {
+        return Err(invalid("invalid file status"));
+    }
+    let mut field = [0; 8];
+    field.copy_from_slice(&body[16..24]);
+    let count = u64::from_le_bytes(field);
+    if (count != 0 && count != size / PART_SIZE as u64 + 1)
+        || count.div_ceil(8) != (body.len() - 24) as u64
+    {
+        return Err(invalid("file status bitmap length mismatch"));
+    }
+    Ok(Availability(body[24..].to_vec()))
+}
+
+pub(crate) async fn begin_download<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &Identity,
+    hash: Ed2kFileHash,
+    size: u64,
+) -> Result<Availability> {
+    send(stream, HELLO, local.encode(HELLO)?).await?;
+    hello::validate(HELLO_ANSWER, &expect(stream, HELLO_ANSWER).await?)?;
+    send(stream, REQUEST_NAME, hash.to_vec()).await?;
+    let name = expect(stream, NAME_ANSWER).await?;
+    if name.len() <= 18
+        || name[..16] != hash
+        || usize::from(u16::from_le_bytes([name[16], name[17]])) != name.len() - 18
+    {
+        return Err(invalid("invalid filename reply"));
+    }
+    // Never use a remote filename as a path.
+    let available = if size > PART_SIZE as u64 {
+        send(stream, SET_FILE, hash.to_vec()).await?;
+        status(&expect(stream, FILE_STATUS).await?, hash, size)?
+    } else {
+        Availability(Vec::new())
+    };
+    send(stream, START_UPLOAD, hash.to_vec()).await?;
+    for _ in 0..=4 {
+        let packet = read_limited(stream, 12).await?;
+        match (packet.protocol, packet.opcode, packet.payload.len()) {
+            (PROTOCOL_EDONKEY, ACCEPT_UPLOAD, 0) => return Ok(available),
+            (PROTOCOL_EMULE, QUEUE_RANKING, 12) => continue,
+            _ => return Err(TransferError::UnexpectedOpcode(packet.opcode)),
+        }
+    }
+    Err(invalid("peer did not accept upload"))
+}
+
+pub(crate) async fn cancel<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<()> {
+    send(stream, CANCEL, Vec::new()).await
+}
+
+pub(crate) async fn begin_upload<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &Identity,
+    uploads: &UploadService,
+) -> Result<Ed2kFileHash> {
+    hello::validate(HELLO, &expect(stream, HELLO).await?)?;
+    send(stream, HELLO_ANSWER, local.encode(HELLO_ANSWER)?).await?;
+    let hash: Ed2kFileHash = expect(stream, REQUEST_NAME)
+        .await?
+        .try_into()
+        .map_err(|_| invalid("invalid filename request"))?;
+    let Some(name) = uploads.shared_name(&hash).await else {
+        send(stream, NOT_FOUND, hash.to_vec()).await?;
+        return Err(invalid("file is not shared"));
+    };
+    if name.is_empty() || name.len() > MAX_CONTROL - 18 {
+        return Err(invalid("unsupported shared filename"));
+    }
+    let mut reply = hash.to_vec();
+    reply.extend((name.len() as u16).to_le_bytes());
+    reply.extend(name.as_bytes());
+    send(stream, NAME_ANSWER, reply).await?;
+    let mut start = read_limited(stream, 16).await?;
+    if start.protocol == PROTOCOL_EDONKEY && start.opcode == SET_FILE && start.payload == hash {
+        let mut body = hash.to_vec();
+        body.extend(0_u64.to_le_bytes()); // Only complete, indexed files are shared.
+        send(stream, FILE_STATUS, body).await?;
+        start = read_limited(stream, 16).await?;
+    }
+    if start.protocol != PROTOCOL_EDONKEY || start.opcode != START_UPLOAD || start.payload != hash {
+        return Err(invalid("expected upload start for selected file"));
+    }
+    send(stream, ACCEPT_UPLOAD, vec![]).await?;
+    Ok(hash)
+}
+
+pub(crate) async fn next_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    hash: Ed2kFileHash,
+) -> Result<Option<protocol::RequestPartsPayload>> {
+    let packet = read_limited(stream, 64).await?;
+    if packet.protocol != PROTOCOL_EDONKEY {
+        return Err(TransferError::UnsupportedProtocol(packet.protocol));
+    }
+    if packet.opcode == CANCEL && packet.payload.is_empty() {
+        return Ok(None);
+    }
+    if packet.opcode != protocol::OP_REQUESTPARTS {
+        return Err(TransferError::UnexpectedOpcode(packet.opcode));
+    }
+    let request = protocol::decode_requestparts_payload(&packet.payload)?;
+    if request.file_hash != hash || request.blocks.is_empty() {
+        return Err(invalid("invalid request for selected file"));
+    }
+    Ok(Some(request))
+}
+
+pub(crate) async fn send_block<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    hash: Ed2kFileHash,
+    block: BlockRange,
+    data: &[u8],
+) -> Result<()> {
+    let (_, len) = protocol::checked_block_range(block.start, block.end)?;
+    if data.len() != len {
+        return Err(invalid("shared block length mismatch"));
+    }
+    // Match iMule's roughly 10 KiB chunks, folding the remainder into
+    // the last fragment so it never becomes a tiny extra packet.
+    let chunks = (len / 10240).max(1);
+    let step = len / chunks;
+    for index in 0..chunks {
+        let offset = index * step;
+        let end = if index + 1 == chunks {
+            len
+        } else {
+            offset + step
+        };
+        let payload = protocol::encode_sendingpart_payload(
+            hash,
+            block.start + offset as u64,
+            block.start + end as u64,
+            &data[offset..end],
+        )?;
+        send(stream, protocol::OP_SENDINGPART, payload).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

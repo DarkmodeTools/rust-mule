@@ -11,6 +11,12 @@ This file exists because chat sessions are not durable project memory. In the ne
   - Local formatting, Clippy with warnings denied, 294 tests and offline KAD smoke passed. Fault injection covered partial writes and interruption after rotation. A separate process verified contention, lock release on exit, backup recovery and unchanged source checksums and timestamps.
   - Next, connect explicit storage selection to download progress and recheck final IDs before publication. Advisory locking does not exclude iMule. Live client handoff remains unverified.
 
+- 2026-12-16 — First peer transfer session on `feature/imule-peer-transfer` from #79, independent of #80.
+  - Require the iMule greeting, file choice and upload acceptance before requesting data. Negotiate a single file per stream. Rotate candidate sources and lease one block at a time after connection.
+  - Send roughly 10 KiB fragments. Reassemble within the requested range and decompress only a complete compressed stream for a live peer lease. A timeout drops partial bytes.
+  - Local formatting, strict Clippy, 302 tests and offline KAD smoke passed. Fixtures cover both greeting formats, queue rank, a six-frame 64 KiB split, 64-bit offsets, corruption, duplicates, cancellation and retry.
+  - Next, support hashset exchange and longer queue waits, then verify transfers against running iMule 2.3.1.5 and 2.3.3.4. The legacy greeting hash is an identifier only.
+
 - 2026-12-16 — Read-only legacy recovery on `feature/imule-legacy-storage`.
   - Added `download::legacy::recover_part` and `imule_part_inspect`. Prefer the validated primary, fall back to the backup and borrow a verified hashset only for the same file ID and size.
   - Merge short tails into the gap map, report excess bytes without truncating and reopen damaged completed parts in memory. Without a hashset, report unchecked parts or verify a gapless file against its eD2k ID.

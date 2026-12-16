@@ -33,8 +33,9 @@ The numbers refer to the findings below. The first group concerns the KAD change
 
 ### Complete peer transfers and mixed-client testing
 
-- [ ] Exchange peer greetings, file status, hashsets and upload queue messages before requesting blocks (7).
-- [ ] Assemble fragmented and compressed blocks within the active reservation. Test slow peers, retries and interrupted transfers (8).
+- [x] Exchange peer greetings, file selection, multipart status and upload acceptance on one bounded stream (7).
+- [x] Split outbound data and assemble plain and compressed blocks within the active reservation. Exercise interrupted transfers and retry on a fresh stream (8).
+- [ ] Add hashset exchange and persistent queue handling. Verify both transfer directions with each reference client on live I2P (7–8).
 - [ ] Check search restrictions, size filtering, notes and publication metadata in both directions (5).
 - [ ] Test both SAM reliability settings and recovery after an extended bridge outage with each iMule version (6).
 
@@ -128,6 +129,16 @@ Both iMule connection managers schedule a delayed restart after losing a server.
 - **Verify** — Run both reference clients against a controlled bridge, with separate keys and private test data. Exercise both reliability options, SAM 3.0 and a later negotiated version, cancellation during a frame, delayed peer lines, bridge outage longer than the first retry, and recovery of both listener and search without manual intervention.
 
 ## File transfers over SAM streams
+
+### Implementation update for findings 7 and 8
+
+Rust-Mule now opens one file per SAM stream. The first message is HELLO (0x29), with a hash length of 16. HELLOANSWER (0x30) starts directly with the hash. Both use a 32-bit tag count. The user hash is a stable checksum of the public transfer destination. It provides no proof of identity. The peer advertises Unicode, compressed data reception, large files and KAD version 8. A required crypt layer, malformed greeting, unnegotiated packed header or bare block request stops the session. Older Rust-Mule builds that skip the greeting will need updating.
+
+The client checks the filename reply against the selected file hash and never uses that name as a local path. For multipart files it checks the 64-bit part count and availability bitmap. The current client can process up to four short queue ranking updates within the 15-second connection and negotiation timeout. Only upload acceptance starts the block phase. The server shares indexed complete files and binds subsequent requests to the selected hash.
+
+The client requests one block at a time, up to four per session. A response has a single deadline inside the lease. Plain fragments can arrive out of order. Matching overlaps count once and conflicting overlaps fail. Compressed packets keep the original start and repeat the total compressed byte count. Only a complete zlib stream matching a live lease and producing exactly the requested bytes can advance progress. The sender uses plain fragments of roughly 10 KiB.
+
+These checks use Rust stream tests and byte fixtures based on both source versions. Hashset requests, persistent queue positions, packed envelopes, ED2Kv2 and live transfers remain open. The original findings below describe the reviewed snapshot.
 
 ### 7. The peer session starts at the wrong step
 

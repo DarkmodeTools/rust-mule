@@ -12,7 +12,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub type Result<T> = std::result::Result<T, DownloadError>;
-const INFLIGHT_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const INFLIGHT_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESERVE_BLOCKS_PER_CALL: usize = 128;
 const MAX_INFLIGHT_LEASES_PER_PEER: usize = 32;
 const MAX_INFLIGHT_LEASES_PER_DOWNLOAD: usize = 256;
@@ -1452,39 +1452,38 @@ async fn ingest_inbound_packet(
                     "compressedpart file hash mismatch".to_string(),
                 ));
             }
-            if p.unpacked_len == 0 {
+            if p.compressed_total() == 0 || p.compressed_data.len() != p.compressed_total() {
                 return Err(DownloadError::InvalidInput(
-                    "compressedpart unpacked_len must be > 0".to_string(),
+                    "compressedpart length mismatch".into(),
                 ));
             }
-            let decompressed =
-                crate::kad::packed::inflate_zlib(&p.compressed_data, p.unpacked_len as usize)
-                    .map_err(|e| {
-                        DownloadError::InvalidInput(format!(
-                            "invalid compressedpart zlib payload: {e}"
-                        ))
-                    })?;
-            if decompressed.len() != p.unpacked_len as usize {
-                return Err(DownloadError::InvalidInput(format!(
-                    "compressedpart unpacked_len mismatch: declared={}, actual={}",
-                    p.unpacked_len,
-                    decompressed.len()
-                )));
-            }
-            let end = p
-                .start
-                .checked_add(u64::from(p.unpacked_len))
-                .and_then(|v| v.checked_sub(1))
+            // Never inflate before authorizing this peer, offset and output bound.
+            let block = d
+                .leases
+                .iter()
+                .find(|lease| {
+                    lease.peer_id == peer_id
+                        && lease.range.start == p.start
+                        && lease.deadline > Instant::now()
+                })
                 .ok_or_else(|| {
-                    DownloadError::InvalidInput("compressedpart range overflow".to_string())
+                    DownloadError::InvalidInput(
+                        "compressed block is not leased by this peer".into(),
+                    )
+                })?
+                .range;
+            let (_, limit) = protocol::checked_block_range(block.start, block.end)
+                .map_err(|e| DownloadError::InvalidInput(e.to_string()))?;
+            let data =
+                crate::kad::packed::inflate_transfer(&p.compressed_data, limit).map_err(|e| {
+                    DownloadError::InvalidInput(format!("invalid compressedpart zlib payload: {e}"))
                 })?;
-            (
-                BlockRange {
-                    start: p.start,
-                    end,
-                },
-                decompressed,
-            )
+            if data.len() != limit {
+                return Err(DownloadError::InvalidInput(
+                    "compressedpart does not fill its lease".into(),
+                ));
+            }
+            (block, data)
         }
         other => {
             return Err(DownloadError::InvalidInput(format!(
@@ -2874,7 +2873,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&hex_hash(HELLO_HASH));
         payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.extend_from_slice(&5u32.to_le_bytes());
+        payload.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         payload.extend_from_slice(&compressed);
 
         let got = handle
@@ -3113,7 +3112,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&hex_hash("0123456789abcdef0123456789abcdef"));
         payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.extend_from_slice(&5u32.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
         payload.extend_from_slice(b"not-zlib");
 
         let err = handle

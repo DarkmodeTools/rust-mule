@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, SamDatagramTransport},
+    download::transfer::peer,
     i2p::sam::{SamClient, SamDatagramSocket, SamDatagramTcp, SamError, SamKadSocket, SamKeys},
     single_instance::SingleInstanceLock,
 };
@@ -253,6 +254,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
 
     let my_dest = decode_sam_destination(&keys.pub_key, "sam")?;
     let transfer_dest = decode_sam_destination(&transfer_keys.pub_key, "sam transfer")?;
+    let peer_identity = peer::Identity::new(&transfer_dest, my_dest);
     let mut hash_bytes = [0u8; 4];
     hash_bytes.copy_from_slice(&my_dest[..4]);
     let my_dest_hash: u32 = u32::from_le_bytes(hash_bytes);
@@ -310,6 +312,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
                 sam_host_for_pump,
                 sam_port_for_pump,
                 transfer_session_id_for_pump,
+                peer_identity,
             )
             .await;
         });
@@ -331,6 +334,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
                     max_concurrent_transfer_streams: transfer_listener_max_streams,
                     session_id: transfer_listener_session,
                     keys: transfer_listener_keys,
+                    peer_identity,
                 },
                 transfer_upload_service,
                 transfer_runtime_stats_for_listener,
@@ -642,17 +646,19 @@ async fn run_download_transfer_pump(
     sam_host: String,
     sam_port: u16,
     transfer_session_id: String,
+    peer_identity: peer::Identity,
 ) {
     const PUMP_TICK: Duration = Duration::from_secs(2);
     const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
     const SEARCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
-    const MAX_BLOCKS_PER_RESERVE: usize = 4;
+    const MAX_BLOCKS_PER_SESSION: usize = 4;
     const BLOCK_SIZE: u64 = 64 * 1024;
     const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
     let mut ticker = tokio::time::interval(PUMP_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_search_by_file = HashMap::<String, Instant>::new();
+    let mut source_round = 0usize;
 
     loop {
         ticker.tick().await;
@@ -665,6 +671,7 @@ async fn run_download_transfer_pump(
             }
         };
 
+        source_round = source_round.wrapping_add(1);
         for d in downloads {
             match d.state {
                 crate::download::PartState::Queued | crate::download::PartState::Downloading => {}
@@ -694,7 +701,10 @@ async fn run_download_transfer_pump(
                 Ok(Ok(s)) => s,
                 _ => continue,
             };
-            let Some(source) = sources.first() else {
+            // Rotate through candidates so an unavailable first source
+            // cannot prevent trying a peer with the requested part.
+            let Some(source) = sources.get(source_round.wrapping_sub(1) % sources.len().max(1))
+            else {
                 let file_key = file_id.to_hex_lower();
                 let now = Instant::now();
                 let should_search = last_search_by_file
@@ -714,123 +724,83 @@ async fn run_download_transfer_pump(
             let peer_id = source.source_id.to_hex_lower();
             let peer_dest = crate::i2p::b64::encode(&source.tcp_dest);
 
-            let blocks = match download_handle
-                .reserve_blocks_for_peer(
-                    d.part_number,
-                    peer_id.clone(),
-                    MAX_BLOCKS_PER_RESERVE,
-                    BLOCK_SIZE,
+            if d.missing_ranges == 0 {
+                continue;
+            }
+            // Connect and wait for upload acceptance before starting a lease.
+            let session = tokio::time::timeout(TRANSFER_IO_TIMEOUT, async {
+                let mut stream = crate::i2p::sam::SamStream::connect(
+                    &sam_host,
+                    sam_port,
+                    &transfer_session_id,
+                    &peer_dest,
                 )
-                .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        part = d.part_number,
-                        "download transfer pump reserve failed"
-                    );
+                .await?;
+                let available =
+                    peer::begin_download(&mut stream, &peer_identity, file_hash.0, file_size)
+                        .await
+                        .map_err(|err| AppError::InvalidState(err.to_string()))?;
+                Ok::<_, AppError>((stream, available))
+            })
+            .await;
+            let (mut stream, available) = match session {
+                Ok(Ok(session)) => session,
+                Ok(Err(err)) => {
+                    tracing::debug!(error=%err,part=d.part_number,"peer session rejected");
+                    continue;
+                }
+                Err(_) => {
+                    tracing::debug!(part = d.part_number, "peer negotiation timed out");
                     continue;
                 }
             };
-            if blocks.is_empty() {
-                continue;
-            }
-
-            match fetch_blocks_from_peer(
-                &sam_host,
-                sam_port,
-                &transfer_session_id,
-                &peer_dest,
-                file_hash.0,
-                &blocks,
-                TRANSFER_IO_TIMEOUT,
-            )
-            .await
-            {
-                Ok(packets) => {
-                    for (block, packet) in blocks.iter().copied().zip(packets) {
-                        if let Err(err) = download_handle
-                            .ingest_inbound_packet(d.part_number, peer_id.clone(), packet)
-                            .await
-                        {
-                            tracing::debug!(
-                                error = %err,
-                                part = d.part_number,
-                                peer = %peer_id,
-                                start = block.start,
-                                end = block.end,
-                                "download transfer ingest failed"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        part = d.part_number,
-                        peer = %peer_id,
-                        dest = %crate::i2p::b64::short(&peer_dest),
-                        "download transfer fetch failed"
-                    );
-                    for block in blocks {
+            // Only one request is outstanding. Commit each completed lease
+            // before requesting the next so slow responses cannot age a batch.
+            for _ in 0..MAX_BLOCKS_PER_SESSION {
+                let block = match download_handle
+                    .reserve_blocks_for_peer(d.part_number, peer_id.clone(), 1, BLOCK_SIZE)
+                    .await
+                {
+                    Ok(blocks) if !blocks.is_empty() => blocks[0],
+                    _ => break,
+                };
+                let response = if available.covers(block) {
+                    tokio::time::timeout(
+                        crate::download::service::INFLIGHT_LEASE_TIMEOUT - Duration::from_secs(1),
+                        crate::download::transfer::request_block(&mut stream, file_hash.0, block),
+                    )
+                    .await
+                    .map_err(|_| "peer block timeout".to_owned())
+                    .and_then(|r| r.map_err(|err| err.to_string()))
+                } else {
+                    Err("peer lacks requested part".into())
+                };
+                let result = match response {
+                    Ok(packet) => download_handle
+                        .ingest_inbound_packet(d.part_number, peer_id.clone(), packet)
+                        .await
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err),
+                };
+                match result {
+                    Ok(summary) if summary.state == crate::download::PartState::Downloading => (),
+                    Ok(_) => break,
+                    Err(err) => {
+                        tracing::debug!(error=%err,part=d.part_number,"peer block failed");
                         let _ = download_handle
-                            .mark_block_failed_by_peer(
-                                d.part_number,
-                                peer_id.clone(),
-                                block,
-                                err.to_string(),
-                            )
+                            .mark_block_failed_by_peer(d.part_number, peer_id.clone(), block, err)
                             .await;
+                        break;
                     }
-                    let _ = download_handle.peer_disconnected(peer_id.clone()).await;
                 }
             }
+            let _ = tokio::time::timeout(Duration::from_secs(1), peer::cancel(&mut stream)).await;
         }
     }
 }
 
-async fn fetch_blocks_from_peer(
-    sam_host: &str,
-    sam_port: u16,
-    transfer_session_id: &str,
-    peer_dest: &str,
-    file_hash: [u8; 16],
-    blocks: &[crate::download::service::BlockRange],
-    io_timeout: Duration,
-) -> AppResult<Vec<crate::download::service::InboundPacket>> {
-    let mut stream = tokio::time::timeout(
-        io_timeout,
-        crate::i2p::sam::SamStream::connect(sam_host, sam_port, transfer_session_id, peer_dest),
-    )
-    .await
-    .map_err(|_| {
-        AppError::InvalidState(format!(
-            "timed out connecting to peer {} via SAM (session {})",
-            crate::i2p::b64::short(peer_dest),
-            transfer_session_id
-        ))
-    })??;
-    let mut packets = Vec::with_capacity(blocks.len());
-    for block in blocks.iter().copied() {
-        let packet = tokio::time::timeout(
-            io_timeout,
-            crate::download::transfer::request_block(&mut stream, file_hash, block),
-        )
-        .await
-        .map_err(|_| {
-            AppError::InvalidState(format!(
-                "timed out fetching block {}-{} from peer",
-                block.start, block.end
-            ))
-        })?
-        .map_err(|err| AppError::InvalidState(err.to_string()))?;
-        packets.push(packet);
-    }
-    Ok(packets)
-}
-
 struct TransferListenerConfig {
+    peer_identity: peer::Identity,
     sam_host: String,
     sam_port: u16,
     control_timeout: Duration,
@@ -934,10 +904,17 @@ async fn run_transfer_accept_loop(
             Ok((stream, peer_dest)) => {
                 backoff = Duration::from_secs(1);
                 let upload_service = Arc::clone(&upload_service);
+                let peer_identity = config.peer_identity;
                 let guard = TransferStreamGuard::new(permit, Arc::clone(&transfer_runtime_stats));
                 tokio::spawn(async move {
-                    if let Err(err) =
-                        handle_transfer_stream(stream, peer_dest, upload_service, guard).await
+                    if let Err(err) = handle_transfer_stream(
+                        stream,
+                        peer_dest,
+                        upload_service,
+                        peer_identity,
+                        guard,
+                    )
+                    .await
                     {
                         tracing::debug!(error = %err, "transfer stream handler exited with error");
                     }
@@ -966,12 +943,14 @@ async fn handle_transfer_stream(
     mut stream: crate::i2p::sam::SamStream,
     peer_dest: Option<String>,
     upload_service: Arc<crate::upload::UploadService>,
+    local: peer::Identity,
     _guard: TransferStreamGuard,
 ) -> AppResult<()> {
     handle_transfer_io(
         &mut stream,
         peer_dest.as_deref(),
         Arc::clone(&upload_service),
+        local,
     )
     .await
 }
@@ -980,6 +959,7 @@ async fn handle_transfer_io<S>(
     stream: &mut S,
     peer_dest: Option<&str>,
     upload_service: Arc<crate::upload::UploadService>,
+    local: peer::Identity,
 ) -> AppResult<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -988,38 +968,31 @@ where
     const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(30);
     let peer_label = peer_dest.unwrap_or("unknown");
 
+    let hash = tokio::time::timeout(
+        TRANSFER_IO_TIMEOUT,
+        peer::begin_upload(stream, &local, &upload_service),
+    )
+    .await
+    .map_err(|_| AppError::InvalidState("peer handshake timeout".into()))?
+    .map_err(|err| AppError::InvalidState(err.to_string()))?;
     loop {
-        let packet = match tokio::time::timeout(
-            TRANSFER_IO_TIMEOUT,
-            crate::download::transfer::read_packet(stream),
-        )
-        .await
-        {
-            Ok(Ok(packet)) => packet,
-            Ok(Err(crate::download::transfer::TransferError::Io(err)))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+        let request =
+            match tokio::time::timeout(TRANSFER_IO_TIMEOUT, peer::next_request(stream, hash)).await
             {
-                return Ok(());
-            }
-            Ok(Err(err)) => return Err(AppError::InvalidState(err.to_string())),
-            Err(_) => return Ok(()),
-        };
-
-        if packet.opcode != crate::download::protocol::OP_REQUESTPARTS {
-            return Err(AppError::InvalidState(format!(
-                "unexpected transfer request opcode 0x{:02x}",
-                packet.opcode
-            )));
-        }
-
-        let request = crate::download::protocol::decode_requestparts_payload(&packet.payload)
-            .map_err(crate::download::transfer::TransferError::from)
-            .map_err(|err| AppError::InvalidState(err.to_string()))?;
+                Ok(Ok(Some(request))) => request,
+                Ok(Ok(None)) | Err(_) => return Ok(()),
+                Ok(Err(crate::download::transfer::TransferError::Io(err)))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(());
+                }
+                Ok(Err(err)) => return Err(AppError::InvalidState(err.to_string())),
+            };
         let hash_hex = crate::kad::KadId(request.file_hash).to_hex_lower();
 
         for block in request.blocks {
-            let payload = upload_service
-                .build_sending_part_payload(&request.file_hash, block.start, block.end)
+            let bytes = upload_service
+                .read_block(&hash, block.start, block.end)
                 .await?;
             upload_service.note_sending(
                 &hash_hex,
@@ -1027,29 +1000,26 @@ where
                 block.start,
                 block.end,
                 UPLOAD_ACTIVITY_TTL,
-                payload.source,
+                crate::upload::UploadPayloadSource::SharedFile,
             );
-
-            let response = crate::download::transfer::TransferPacket::new(
-                crate::download::transfer::PROTOCOL_EDONKEY,
-                crate::download::protocol::OP_SENDINGPART,
-                payload.payload,
-            )
-            .map_err(|err| AppError::InvalidState(err.to_string()))?;
-            tokio::time::timeout(
+            let sent = tokio::time::timeout(
                 TRANSFER_IO_TIMEOUT,
-                crate::download::transfer::write_packet(stream, &response),
+                peer::send_block(stream, hash, block, &bytes),
             )
-            .await
-            .map_err(|_| AppError::InvalidState("upload write timed out".into()))?
-            .map_err(|err| AppError::InvalidState(err.to_string()))?;
+            .await;
             upload_service.note_terminal(
                 &hash_hex,
                 peer_label,
                 block.start,
                 block.end,
-                crate::upload::UploadTerminalReason::Completed,
+                if matches!(&sent, Ok(Ok(()))) {
+                    crate::upload::UploadTerminalReason::Completed
+                } else {
+                    crate::upload::UploadTerminalReason::Dropped
+                },
             );
+            sent.map_err(|_| AppError::InvalidState("upload write timed out".into()))?
+                .map_err(|err| AppError::InvalidState(err.to_string()))?;
         }
     }
 }
@@ -1609,7 +1579,10 @@ async fn ensure_nodes_seed_files(initseed: &Path, fallback: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::handle_transfer_io;
+    use super::{handle_transfer_io, peer};
+    fn identity() -> peer::Identity {
+        peer::Identity::new(&[1; 387], [0; 387])
+    }
     use crate::download::service::BlockRange;
     use crate::download::transfer::{PROTOCOL_EDONKEY, TransferPacket, write_packet};
     use crate::share::SharedLibrary;
@@ -1652,11 +1625,15 @@ mod tests {
         let uploads = Arc::new(UploadService::new(Arc::new(RwLock::new(library))));
         let (mut client, mut server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(async move {
-            handle_transfer_io(&mut server, Some("peer-b64"), uploads).await
+            handle_transfer_io(&mut server, Some("peer-b64"), uploads, identity()).await
         });
+        peer::begin_download(&mut client, &identity(), hash, 5)
+            .await
+            .unwrap();
         let packet = crate::download::transfer::request_block(&mut client, hash, blocks[0])
             .await
             .unwrap();
+        peer::cancel(&mut client).await.unwrap();
         drop(client);
         handler.await.unwrap().unwrap();
         let result = handle
@@ -1674,7 +1651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transfer_handler_closes_without_sending_unavailable_content() {
+    async fn transfer_handler_rejects_requests_before_greeting() {
         let upload_service = Arc::new(UploadService::new(Arc::new(RwLock::new(
             SharedLibrary::default(),
         ))));
@@ -1685,7 +1662,9 @@ mod tests {
 
         let handler = tokio::spawn({
             let upload_service = Arc::clone(&upload_service);
-            async move { handle_transfer_io(&mut server, Some("peer-b64"), upload_service).await }
+            async move {
+                handle_transfer_io(&mut server, Some("peer-b64"), upload_service, identity()).await
+            }
         });
 
         write_packet(&mut client, &request)
@@ -1712,7 +1691,7 @@ mod tests {
 
         let handler = tokio::spawn({
             let upload_service = Arc::clone(&upload_service);
-            async move { handle_transfer_io(&mut server, None, upload_service).await }
+            async move { handle_transfer_io(&mut server, None, upload_service, identity()).await }
         });
 
         write_packet(&mut client, &packet)
@@ -1723,9 +1702,6 @@ mod tests {
             .await
             .expect("handler join")
             .expect_err("unexpected opcode must fail");
-        assert!(
-            err.to_string()
-                .contains("unexpected transfer request opcode 0x01")
-        );
+        assert!(err.to_string().contains("unexpected transfer opcode 0x01"));
     }
 }
