@@ -15,6 +15,7 @@ Last Reviewed: 2026-03-10
    - expose counters required to verify these policies in long-run baselines
 6. v1 interop objective: seamless mixed-client operation with iMule over I2P.
    - protocol interoperability is release-critical (behavioral parity is secondary)
+   - Track KAD, SAM, peer transfer and download resume work in the [iMule compatibility checklist](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md#work-checklist).
 
 ## Scope (Current Iteration)
 

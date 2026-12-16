@@ -176,7 +176,7 @@ pub(super) async fn handle_inbound_impl(
             let mut payload = Vec::with_capacity(16 + 2 * I2P_DEST_LEN + 1);
             payload.extend_from_slice(&crypto.my_kad_id.to_crypt_bytes());
             payload.extend_from_slice(&crypto.my_dest);
-            payload.extend_from_slice(&crypto.my_dest);
+            payload.extend_from_slice(&crypto.my_transfer_dest);
             // iMule uses `CContact::Self().WriteToKad1Contact`, which writes `GetType()`.
             // For KAD contacts, the default "good contact" type is 3.
             payload.push(3);
@@ -206,8 +206,12 @@ pub(super) async fn handle_inbound_impl(
                     udp_dest: n.udp_dest,
                 })
                 .collect::<Vec<_>>();
-            let payload =
-                encode_kad2_bootstrap_res(crypto.my_kad_id, 8, &crypto.my_dest, &kad2_contacts);
+            let payload = encode_kad2_bootstrap_res(
+                crypto.my_kad_id,
+                crate::kad::wire::LOCAL_KAD_VERSION,
+                &crypto.my_transfer_dest,
+                &kad2_contacts,
+            );
             let res_plain = KadPacket::encode(KADEMLIA2_BOOTSTRAP_RES, &payload);
             let sender_verify_key = udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
             let out = if decrypted.was_obfuscated && decrypted.sender_verify_key != 0 {
@@ -294,14 +298,18 @@ pub(super) async fn handle_inbound_impl(
             let receiver_verify_key = decrypted.sender_verify_key;
             let sender_verify_key = udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
 
-            let mut res_payload = encode_kad2_hello(8, crypto.my_kad_id, &crypto.my_dest);
-            // Ask for HELLO_RES_ACK (TAG_KADMISCOPTIONS bit 0x04).
-            // NOTE: `encode_kad2_hello` already includes one tag (our agent). Bump count and append misc options.
-            let tag_count_idx = 1 + 16 + I2P_DEST_LEN;
-            res_payload[tag_count_idx] = 2; // tag count
-            res_payload.push(0x89); // TAGTYPE_UINT8 | 0x80 (numeric)
-            res_payload.push(TAG_KADMISCOPTIONS);
-            res_payload.push(0x04);
+            let mut res_payload = encode_kad2_hello(
+                crate::kad::wire::LOCAL_KAD_VERSION,
+                crypto.my_kad_id,
+                &crypto.my_dest,
+            );
+            let challenge = !valid_receiver_key
+                && hello.kad_version >= 8
+                && svc.routing.id_for_dest(&from_dest_b64) == Some(hello.node_id);
+            if challenge {
+                res_payload[1 + 16 + I2P_DEST_LEN] += 1;
+                res_payload.extend_from_slice(&[0x89, TAG_KADMISCOPTIONS, 0x04]);
+            }
 
             let res_plain = KadPacket::encode(KADEMLIA2_HELLO_RES, &res_payload);
             let out = if hello.kad_version >= 6 && decrypted.was_obfuscated {
@@ -326,8 +334,19 @@ pub(super) async fn handle_inbound_impl(
             )
             .await
             .is_ok_and(|sent| sent)
+                && challenge
             {
-                track_outgoing_request(svc, &from_dest_b64, KADEMLIA2_HELLO_RES, None, now, None);
+                svc.tracked_out_requests.retain(|t| {
+                    t.dest_b64 != from_dest_b64 || t.request_opcode != KADEMLIA2_HELLO_RES
+                });
+                track_outgoing_request(
+                    svc,
+                    &from_dest_b64,
+                    KADEMLIA2_HELLO_RES,
+                    Some(hello.node_id),
+                    now,
+                    None,
+                );
             }
         }
 
@@ -388,7 +407,13 @@ pub(super) async fn handle_inbound_impl(
         }
 
         KADEMLIA2_HELLO_RES_ACK => {
-            if pkt.payload.len() < 17 || match_reply(svc, &[KADEMLIA2_HELLO_RES], None).is_none() {
+            let Ok(id) = crate::kad::wire::decode_hello_ack(&pkt.payload) else {
+                return Ok(());
+            };
+            if !valid_receiver_key
+                || svc.routing.id_for_dest(&from_dest_b64) != Some(id)
+                || match_reply(svc, &[KADEMLIA2_HELLO_RES], Some(id)).is_none()
+            {
                 return Ok(());
             }
             refresh_sender(&mut svc.routing);
@@ -433,7 +458,7 @@ pub(super) async fn handle_inbound_impl(
 
             let max = (req.requested_contacts as usize)
                 .min(crate::kad::wire::contact_limit(sock.reply_budget(), false));
-            let contacts = svc.routing.closest_to(req.target, max, from_hash);
+            let contacts = svc.routing.closest_verified_to(req.target, max, from_hash);
             let kad2_contacts = contacts
                 .iter()
                 .map(|n| crate::kad::wire::Kad2Contact {
@@ -934,18 +959,29 @@ pub(super) async fn handle_inbound_impl(
                         st.hit.file_type.as_deref(),
                     )
                 });
-            let page = keyword_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
-            let sent = send_search_page(
-                svc,
-                sock,
-                cfg,
-                &from_dest_b64,
-                &page.payload,
-                decrypted.sender_verify_key,
-                udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
-            )
-            .await?;
-            tracing::debug!(selected = page.count, sent, "handled keyword search");
+            let pages = crate::kad::wire::search_pages(results, |rows| {
+                keyword_page(crypto.my_kad_id, req.target, sock.reply_budget(), rows)
+            });
+            let selected: u16 = pages.iter().map(|page| page.count).sum();
+            let mut returned = 0u16;
+            for page in pages {
+                let sent = send_search_page(
+                    svc,
+                    sock,
+                    cfg,
+                    &from_dest_b64,
+                    &page.payload,
+                    decrypted.sender_verify_key,
+                    udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
+                )
+                .await?;
+                if !sent {
+                    break;
+                }
+                returned += page.count;
+            }
+
+            tracing::debug!(selected, returned, "handled keyword search");
         }
 
         KADEMLIA2_SEARCH_SOURCE_REQ => {
@@ -982,23 +1018,34 @@ pub(super) async fn handle_inbound_impl(
                 .flatten()
                 .skip(req.start_position as usize)
                 .map(|(sid, entry)| (*sid, &entry.tcp_dest, &entry.udp_dest));
-            let page = source_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
-            if page.count > 0 {
+            let pages = crate::kad::wire::search_pages(results, |rows| {
+                source_page(crypto.my_kad_id, req.target, sock.reply_budget(), rows)
+            });
+            let selected: u16 = pages.iter().map(|page| page.count).sum();
+            let mut returned = 0u16;
+            for page in pages {
+                let sent = send_search_page(
+                    svc,
+                    sock,
+                    cfg,
+                    &from_dest_b64,
+                    &page.payload,
+                    decrypted.sender_verify_key,
+                    udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
+                )
+                .await?;
+                if !sent {
+                    break;
+                }
+                returned += page.count;
+            }
+
+            if selected > 0 {
                 svc.stats_window.source_search_hits += 1;
             } else {
                 svc.stats_window.source_search_misses += 1;
             }
-            let sent = send_search_page(
-                svc,
-                sock,
-                cfg,
-                &from_dest_b64,
-                &page.payload,
-                decrypted.sender_verify_key,
-                udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash),
-            )
-            .await?;
-            let returned = if sent { page.count } else { 0 };
+
             svc.stats_window.source_search_results_served += u64::from(returned);
             tracing::info!(
                 event = "source_store_query",
@@ -1007,16 +1054,16 @@ pub(super) async fn handle_inbound_impl(
                 start = req.start_position,
                 file_size = req.file_size,
                 available,
-                selected = page.count,
+                selected,
                 returned,
-                sent,
-                hit = page.count > 0,
+                sent = selected == returned,
+                hit = selected > 0,
                 "handled SEARCH_SOURCE_REQ from source store"
             );
         }
 
         KADEMLIA2_SEARCH_RES => {
-            let res: Kad2SearchRes = match decode_kad2_search_res(&pkt.payload) {
+            let mut res: Kad2SearchRes = match decode_kad2_search_res(&pkt.payload) {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::debug!(
@@ -1046,7 +1093,9 @@ pub(super) async fn handle_inbound_impl(
                 svc.stats_window.dropped_unparsable += 1;
                 return Ok(());
             };
-            let Some(request) = match_reply(svc, expected, Some(res.key)) else {
+            let Some(request) =
+                accept_search_page(svc, &from_dest_b64, expected, &mut res, payload.len(), now)
+            else {
                 return Ok(());
             };
             refresh_sender(&mut svc.routing);

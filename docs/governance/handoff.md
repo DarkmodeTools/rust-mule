@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-16 — KAD corrections for iMule 2.3.1.5 and 2.3.3.4 on `feature/transfer-integrity-sam`.
+  - Supersede the TCP budget below with 10,240 bytes including encryption. Retain 8,192 for forwarding. Send whole records across bounded pages and count only successful sends.
+  - Match one logical search, accept distinct rows for up to 15 seconds after the first page within the original deadline and cap packets, bytes and rows. Empty first replies close the request.
+  - Use KAD version 8, advertise the stream destination in bootstrap replies, check ACK identity and key against the pending challenge and return verified ordinary referrals.
+  - Formatting, Clippy with warnings denied, 258 Rust tests and offline KAD smoke passed. The 12+1 source comparison uses loopback fixtures. Live I2P timing and cross-client trials remain open.
+
 - 2026-12-16 — KAD reply budgets and lookup tracking on `feature/transfer-integrity-sam`.
   - Limit outgoing repliable datagrams to 31,744 bytes. Reserve KAD and obfuscation headers within 11,000 bytes for TCP or 8,192 bytes for UDP forwarding. The local macOS UDP limit was 9,216 bytes including the forwarding header.
   - Page source and keyword results by encoded size, limit contact replies and count only sent source records. The next offset is the previous offset plus the encoded record count.
@@ -70,6 +76,11 @@ This file exists because chat sessions are not durable project memory. In the ne
 Implement an iMule-compatible Kademlia (KAD) overlay over **I2P only**, using **SAM v3** `STYLE=DATAGRAM` sessions (UDP forwarding) for peer connectivity.
 
 ## Status
+
+- 2026-12-16 — Added the [iMule compatibility review and checklist](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md#work-checklist) for iMule 2.3.1.5 and 2.3.3.4, main `d440208` and PR #77 at `97998c4`.
+  - CI uses Ubuntu 24.04 for UI smoke tests because Playwright 1.58.2 cannot install Chromium on Ubuntu 26.04. All smoke tests remain enabled.
+  - Prioritize KAD reply sizes, multi-packet searches, endpoint selection and HELLO verification before merging #77.
+  - Keep iMule data separate until legacy metadata detection and recovery are tested on copies. Live mixed-client tests remain open.
 
 - Status (2026-03-20): Download phase 2 now has a real end-to-end transfer baseline on
   `feature/download-phase2-transfer`.

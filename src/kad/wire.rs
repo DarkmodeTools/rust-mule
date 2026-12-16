@@ -371,14 +371,24 @@ pub fn encode_kad2_hello(
     out
 }
 
+pub(crate) const LOCAL_KAD_VERSION: u8 = 8;
+
+pub(crate) fn decode_hello_ack(payload: &[u8]) -> Result<KadId> {
+    let mut r = Reader::new(payload);
+    let id = r.read_uint128_emule()?;
+    r.read_taglist_hello_info()?;
+    if r.i != payload.len() {
+        wire_bail!("trailing HELLO ACK bytes");
+    }
+    Ok(id)
+}
+
 pub fn encode_kad2_hello_req(
     my_kad_version: u8,
     my_id: KadId,
     my_udp_dest: &[u8; I2P_DEST_LEN],
 ) -> Vec<u8> {
     // iMule HELLO_REQ: <kadVersion u8><nodeId u128><udpDest 387><TagList>
-    //
-    // For HELLO_REQ, iMule sends an empty TagList (count=0) and uses kadVersion=1.
     let mut out = Vec::with_capacity(1 + 16 + I2P_DEST_LEN + 1);
     out.push(my_kad_version);
     out.extend_from_slice(&my_id.to_crypt_bytes());
@@ -935,6 +945,28 @@ pub(crate) struct SearchPage {
     pub count: u16,
 }
 
+// Bound the whole response, including very long keyword records. Only an
+// initially empty result gets an empty packet. No empty trailer is needed.
+pub(crate) fn search_pages<I: Iterator + Clone>(
+    results: I,
+    encode: impl Fn(std::iter::Take<std::iter::Skip<I>>) -> SearchPage,
+) -> Vec<SearchPage> {
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    while offset < 64 && pages.len() < 16 {
+        let page = encode(results.clone().skip(offset).take(64 - offset));
+        if page.count == 0 {
+            if pages.is_empty() {
+                pages.push(page);
+            }
+            break;
+        }
+        offset += usize::from(page.count);
+        pages.push(page);
+    }
+    pages
+}
+
 fn search_page<T>(
     my_id: KadId,
     key: KadId,
@@ -1200,6 +1232,9 @@ pub fn decode_kad2_search_res(payload: &[u8]) -> Result<Kad2SearchRes> {
         results.push(Kad2SearchResEntry { answer, tags });
     }
 
+    if r.i != payload.len() {
+        wire_bail!("trailing SEARCH_RES bytes");
+    }
     Ok(Kad2SearchRes {
         sender_id,
         key,
@@ -1603,7 +1638,7 @@ mod tests {
             node_id: id,
             udp_dest: dest,
         };
-        for budget in [8192, 11_000] {
+        for budget in [8192, 10_240] {
             for bootstrap in [false, true] {
                 let contacts = vec![contact.clone(); contact_limit(budget, bootstrap)];
                 let payload = if bootstrap {
@@ -1632,12 +1667,12 @@ mod tests {
             let encrypted =
                 crate::kad::udp_crypto::encrypt_kad_packet_with_receiver_key(&plain, 7, 9).unwrap();
             assert!(
-                encrypted.len() <= 11_000,
+                encrypted.len() <= 10_240,
                 "encoded {} bytes",
                 encrypted.len()
             );
             let decoded = decode_kad2_search_res(&page).unwrap();
-            assert_eq!(decoded.results.len(), (64 - offset).min(13));
+            assert_eq!(decoded.results.len(), (64 - offset).min(12));
             for row in decoded.results {
                 assert_eq!(row.answer, sources[offset].0);
                 offset += 1;
@@ -1659,9 +1694,25 @@ mod tests {
             })
             .collect();
         let encoded = encode_kad2_search_res_keyword(id, id, &results);
-        assert!(encoded.len() + 18 <= 11_000);
+        assert!(encoded.len() + 18 <= 10_240);
         let page = decode_kad2_search_res(&encoded).unwrap();
-        assert_eq!(page.results.len(), 5);
+        assert_eq!(page.results.len(), 4);
+        let pages = search_pages(
+            results
+                .iter()
+                .map(|(id, name, size, kind)| (*id, name.as_str(), *size, kind.as_deref())),
+            |rows| keyword_page(id, id, 10_240, rows),
+        );
+        let mut next = 0;
+        for part in pages {
+            assert!(part.payload.len() + REPLY_OVERHEAD <= 10_240);
+            for row in decode_kad2_search_res(&part.payload).unwrap().results {
+                assert_eq!(row.answer, results[next].0);
+                assert_eq!(row.tags.filename.as_ref(), Some(&results[next].1));
+                next += 1;
+            }
+        }
+        assert_eq!(next, results.len());
         for (row, expected) in page.results.iter().zip(results.iter()) {
             assert_eq!(row.answer, expected.0);
             assert_eq!(row.tags.filename.as_ref(), Some(&expected.1));

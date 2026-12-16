@@ -104,7 +104,7 @@ fn closest_kad2_contacts(
 ) -> Vec<crate::kad::wire::Kad2Contact> {
     let mut candidates = Vec::new();
     for n in known {
-        if n.kad_version == 0 {
+        if !n.verified || n.kad_version == 0 {
             continue;
         }
         if i2p_dest_hash_prefix(&n.udp_dest) == exclude_dest_hash {
@@ -170,7 +170,11 @@ pub async fn bootstrap(
     }
 
     let boot_plain = KadPacket::encode(KADEMLIA2_BOOTSTRAP_REQ, &[]);
-    let hello_plain_payload = encode_kad2_hello_req(1, crypto.my_kad_id, &crypto.my_dest);
+    let hello_plain_payload = encode_kad2_hello_req(
+        crate::kad::wire::LOCAL_KAD_VERSION,
+        crypto.my_kad_id,
+        &crypto.my_dest,
+    );
     let hello_plain = KadPacket::encode(KADEMLIA2_HELLO_REQ, &hello_plain_payload);
 
     tracing::info!(
@@ -211,7 +215,6 @@ pub async fn bootstrap(
         }
 
         // Proactively send HELLO_REQ as well to encourage key exchange and being added to routing tables.
-        // iMule sends HELLO_REQ unobfuscated with kadVersion=1.
         sock.send_to(&dest, &hello_plain).await.map_err(|e| {
             BootstrapError::InvalidState(format!("failed to send KAD2 HELLO_REQ (plain): {e}"))
         })?;
@@ -228,6 +231,7 @@ pub async fn bootstrap(
     let mut hello2_reqs = 0usize;
     let mut hello2_ress = 0usize;
     let mut hello2_ack_sent = 0usize;
+    let mut challenges = BTreeMap::new();
     let mut hello2_ack_recv = 0usize;
     let mut kad2_reqs = 0usize;
     let mut kad2_res_sent = 0usize;
@@ -413,7 +417,11 @@ pub async fn bootstrap(
                 let sender_verify_key =
                     udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
 
-                let mut res_payload = encode_kad2_hello(8, crypto.my_kad_id, &crypto.my_dest);
+                let mut res_payload = encode_kad2_hello(
+                    crate::kad::wire::LOCAL_KAD_VERSION,
+                    crypto.my_kad_id,
+                    &crypto.my_dest,
+                );
                 // If we couldn't validate the receiver key, mimic iMule and request an ACK (Kad v8 only).
                 if !valid_receiver_key && hello.kad_version >= 8 {
                     // TagList: add TAG_KADMISCOPTIONS (u8) with bit2 set.
@@ -455,6 +463,9 @@ pub async fn bootstrap(
                         );
                     }
                 } else {
+                    if !valid_receiver_key && hello.kad_version >= 8 {
+                        challenges.insert(recv.from_destination.clone(), hello.node_id);
+                    }
                     tracing::debug!(
                         to = %crate::i2p::b64::short(&recv.from_destination),
                         "sent KAD2 HELLO_RES"
@@ -563,6 +574,20 @@ pub async fn bootstrap(
                 }
             }
             KADEMLIA2_HELLO_RES_ACK => {
+                let Ok(id) = crate::kad::wire::decode_hello_ack(&pkt.payload) else {
+                    continue;
+                };
+                let Some(peer) = discovered.get_mut(&recv.from_destination) else {
+                    continue;
+                };
+                if !valid_receiver_key
+                    || peer.client_id != id.0
+                    || challenges.get(&recv.from_destination) != Some(&id)
+                {
+                    continue;
+                }
+                challenges.remove(&recv.from_destination);
+                peer.verified = true;
                 hello2_ack_recv += 1;
                 tracing::debug!(
                     from = %crate::i2p::b64::short(&recv.from_destination),
@@ -738,45 +763,49 @@ pub async fn bootstrap(
                     .flatten()
                     .skip(req.start_position as usize)
                     .map(|(sid, (tcp, udp))| (*sid, tcp, udp));
-                let page = source_page(crypto.my_kad_id, req.target, sock.reply_budget(), results);
-                let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &page.payload);
+                for page in crate::kad::wire::search_pages(results, |rows| {
+                    source_page(crypto.my_kad_id, req.target, sock.reply_budget(), rows)
+                }) {
+                    let plain = KadPacket::encode(KADEMLIA2_SEARCH_RES, &page.payload);
 
-                let sender_verify_key =
-                    udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
-                let out = if decrypted.was_obfuscated && decrypted.sender_verify_key != 0 {
-                    udp_crypto::encrypt_kad_packet_with_receiver_key(
-                        &plain,
-                        decrypted.sender_verify_key,
-                        sender_verify_key,
-                    )?
-                } else {
-                    plain
-                };
-
-                if let Err(err) = sock.send_to(&recv.from_destination, &out).await {
-                    if crate::logging::warn_throttled(
-                        "bootstrap_send_kad2_search_res_failed",
-                        Duration::from_secs(30),
-                    ) {
-                        tracing::warn!(
-                            error = %err,
-                            to = %crate::i2p::b64::short(&recv.from_destination),
-                            "failed sending KAD2 SEARCH_RES"
-                        );
+                    let sender_verify_key =
+                        udp_crypto::udp_verify_key(crypto.udp_key_secret, from_hash);
+                    let out = if decrypted.was_obfuscated && decrypted.sender_verify_key != 0 {
+                        udp_crypto::encrypt_kad_packet_with_receiver_key(
+                            &plain,
+                            decrypted.sender_verify_key,
+                            sender_verify_key,
+                        )?
                     } else {
+                        plain
+                    };
+
+                    if let Err(err) = sock.send_to(&recv.from_destination, &out).await {
+                        if crate::logging::warn_throttled(
+                            "bootstrap_send_kad2_search_res_failed",
+                            Duration::from_secs(30),
+                        ) {
+                            tracing::warn!(
+                                error = %err,
+                                to = %crate::i2p::b64::short(&recv.from_destination),
+                                "failed sending KAD2 SEARCH_RES"
+                            );
+                        } else {
+                            tracing::debug!(
+                                error = %err,
+                                to = %crate::i2p::b64::short(&recv.from_destination),
+                                "failed sending KAD2 SEARCH_RES"
+                            );
+                        }
+                        break;
+                    } else {
+                        search_res_sent += 1;
                         tracing::debug!(
-                            error = %err,
                             to = %crate::i2p::b64::short(&recv.from_destination),
-                            "failed sending KAD2 SEARCH_RES"
+                            results = page.count,
+                            "sent KAD2 SEARCH_RES (sources)"
                         );
                     }
-                } else {
-                    search_res_sent += 1;
-                    tracing::debug!(
-                        to = %crate::i2p::b64::short(&recv.from_destination),
-                        results = page.count,
-                        "sent KAD2 SEARCH_RES (sources)"
-                    );
                 }
             }
             KADEMLIA_REQ_DEPRECATED => {

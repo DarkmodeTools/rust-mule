@@ -13,9 +13,9 @@ pub enum SamKadSocket {
 }
 
 impl SamKadSocket {
-    // SAM recommends about 11 KB for delivery reliability. For forwarding
+    // iMule receives at most 10 KiB including obfuscation. For forwarding
     // leave room for the SAM header under a 9,216-byte local UDP limit.
-    pub(crate) const TCP_REPLY_BYTES: usize = 11_000;
+    pub(crate) const TCP_REPLY_BYTES: usize = 10_240;
     pub(crate) const UDP_REPLY_BYTES: usize = 8_192;
 
     pub(crate) fn reply_budget(&self) -> usize {
@@ -33,6 +33,12 @@ impl SamKadSocket {
     }
 
     pub async fn send_to(&mut self, destination: &str, payload: &[u8]) -> Result<()> {
+        if payload.len() > self.reply_budget() {
+            return Err(SamError::protocol(format!(
+                "KAD datagram exceeds {} bytes",
+                self.reply_budget()
+            )));
+        }
         match self {
             Self::UdpForward(sock) => {
                 sock.send_to(destination, payload, SamDatagramSendOpts::default())

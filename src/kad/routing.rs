@@ -317,9 +317,29 @@ impl RoutingTable {
     }
 
     pub fn closest_to(&self, target: KadId, max: usize, exclude_dest_hash: u32) -> Vec<ImuleNode> {
+        self.closest_eligible(target, max, exclude_dest_hash, false)
+    }
+
+    pub(crate) fn closest_verified_to(
+        &self,
+        target: KadId,
+        max: usize,
+        exclude_dest_hash: u32,
+    ) -> Vec<ImuleNode> {
+        self.closest_eligible(target, max, exclude_dest_hash, true)
+    }
+
+    fn closest_eligible(
+        &self,
+        target: KadId,
+        max: usize,
+        exclude_dest_hash: u32,
+        verified_only: bool,
+    ) -> Vec<ImuleNode> {
         let mut out: Vec<ImuleNode> = self
             .by_id
             .values()
+            .filter(|st| !verified_only || st.node.verified)
             .map(|st| st.node.clone())
             .filter(|n| n.kad_version != 0)
             .filter(|n| n.udp_dest_hash_code() != exclude_dest_hash)

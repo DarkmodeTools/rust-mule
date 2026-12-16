@@ -177,7 +177,17 @@ struct ShaperClassPolicy {
 }
 
 #[derive(Debug, Clone)]
+struct SearchWindow {
+    first_reply: Instant,
+    sender: KadId,
+    packets: usize,
+    bytes: usize,
+    answers: HashSet<KadId>,
+}
+
+#[derive(Debug, Clone)]
 struct TrackedOutRequest {
+    search: Option<Box<SearchWindow>>,
     request_id: u64,
     dest_b64: String,
     request_opcode: u8,
@@ -1417,7 +1427,11 @@ async fn maybe_send_hello_to_peer(
         return Ok(());
     }
 
-    let hello_plain_payload = encode_kad2_hello_req(1, crypto.my_kad_id, &crypto.my_dest);
+    let hello_plain_payload = encode_kad2_hello_req(
+        crate::kad::wire::LOCAL_KAD_VERSION,
+        crypto.my_kad_id,
+        &crypto.my_dest,
+    );
     let hello_plain = KadPacket::encode(KADEMLIA2_HELLO_REQ, &hello_plain_payload);
 
     let receiver_verify_key = if peer.udp_key_ip == crypto.my_dest_hash {
@@ -1624,6 +1638,7 @@ fn track_outgoing_request(
     let request_id = svc.next_tracked_out_request_id;
     svc.next_tracked_out_request_id = svc.next_tracked_out_request_id.saturating_add(1);
     svc.tracked_out_requests.push(TrackedOutRequest {
+        search: None,
         request_id,
         dest_b64: dest_b64.to_string(),
         request_opcode,
@@ -1653,18 +1668,75 @@ fn cleanup_tracked_out_requests(svc: &mut KadService, now: Instant) {
         false
     });
     let expired_nodes = svc.pending_reqs.len() < pending_before;
-    let before = svc.tracked_out_requests.len();
+    let mut expired = 0;
     svc.tracked_out_requests.retain(|t| {
-        if t.request_opcode == KADEMLIA2_REQ {
+        if let Some(window) = &t.search {
+            // A successful lookup is no longer pending. Late pages never extend either deadline.
+            return now.saturating_duration_since(window.first_reply) < Duration::from_secs(15)
+                && now.saturating_duration_since(t.inserted) < TRACKED_OUT_REQUEST_TTL;
+        }
+        let keep = if t.request_opcode == KADEMLIA2_REQ {
             !expired_nodes
                 || t.target.is_some_and(|target| {
                     svc.pending_reqs.contains_key(&(t.dest_b64.clone(), target))
                 })
         } else {
-            now.saturating_duration_since(t.inserted) <= TRACKED_OUT_REQUEST_TTL
-        }
+            now.saturating_duration_since(t.inserted) < TRACKED_OUT_REQUEST_TTL
+        };
+        expired += u64::from(!keep);
+        keep
     });
-    svc.stats_window.tracked_out_expired += (before - svc.tracked_out_requests.len()) as u64;
+    svc.stats_window.tracked_out_expired += expired;
+}
+
+// Multiple SEARCH_RES packets share one correlation entry. An empty first
+// reply is terminal and carries no tags identifying the search family.
+fn accept_search_page(
+    svc: &mut KadService,
+    dest: &str,
+    expected: &[u8],
+    res: &mut Kad2SearchRes,
+    bytes: usize,
+    now: Instant,
+) -> Option<u8> {
+    cleanup_tracked_out_requests(svc, now);
+    let Some(pos) = svc.tracked_out_requests.iter().position(|t| {
+        t.dest_b64 == dest && t.target == Some(res.key) && expected.contains(&t.request_opcode)
+    }) else {
+        svc.stats_window.tracked_out_unmatched += 1;
+        return None;
+    };
+    let tracked = &mut svc.tracked_out_requests[pos];
+    if res.results.is_empty() {
+        if tracked.search.is_some() {
+            return None;
+        }
+        svc.stats_window.tracked_out_matched += 1;
+        return Some(svc.tracked_out_requests.remove(pos).request_opcode);
+    }
+    let window = tracked.search.get_or_insert_with(|| {
+        Box::new(SearchWindow {
+            first_reply: now,
+            sender: res.sender_id,
+            packets: 0,
+            bytes: 0,
+            answers: HashSet::new(),
+        })
+    });
+    if window.sender != res.sender_id || window.packets >= 32 || window.bytes + bytes > 256 * 1024 {
+        return None;
+    }
+    window.packets += 1;
+    window.bytes += bytes;
+    res.results
+        .retain(|row| window.answers.len() < 300 && window.answers.insert(row.answer));
+    if res.results.is_empty() {
+        return None;
+    }
+    if window.packets == 1 {
+        svc.stats_window.tracked_out_matched += 1;
+    }
+    Some(tracked.request_opcode)
 }
 
 // Call only after decoding the response. The target is the full echoed ID,
@@ -2359,7 +2431,11 @@ async fn send_hello_batch(
         return Ok(());
     }
 
-    let hello_plain_payload = encode_kad2_hello_req(1, crypto.my_kad_id, &crypto.my_dest);
+    let hello_plain_payload = encode_kad2_hello_req(
+        crate::kad::wire::LOCAL_KAD_VERSION,
+        crypto.my_kad_id,
+        &crypto.my_dest,
+    );
     let hello_plain = KadPacket::encode(KADEMLIA2_HELLO_REQ, &hello_plain_payload);
 
     for p in peers.drain(..) {
@@ -2455,7 +2531,11 @@ async fn debug_probe_peer(
     };
     let peer = st.node.clone();
 
-    let hello_payload = encode_kad2_hello_req(1, crypto.my_kad_id, &crypto.my_dest);
+    let hello_payload = encode_kad2_hello_req(
+        crate::kad::wire::LOCAL_KAD_VERSION,
+        crypto.my_kad_id,
+        &crypto.my_dest,
+    );
     let hello_plain = KadPacket::encode(KADEMLIA2_HELLO_REQ, &hello_payload);
     if shaper_send(
         svc,
