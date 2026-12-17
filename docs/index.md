@@ -22,6 +22,7 @@
 
 - [iMule Compatibility Review and Work Checklist](./20_protocol/IMULE_COMPATIBILITY_REVIEW.md)
 - [iMule Compatibility Timing](./20_protocol/IMULE_COMPABILITY_TIMING.md)
+- [KAD discovery and source lookup investigation](./20_protocol/KAD_QUERY_COVERAGE.md)
 - [KAD Parity](./20_protocol/kad_parity.md)
 
 ## 30 Operations

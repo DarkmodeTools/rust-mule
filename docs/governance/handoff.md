@@ -1,9 +1,14 @@
 Status: ACTIVE
-Last Reviewed: 2026-03-20
+Last Reviewed: 2026-12-17
 
 # Handoff / Continuation Notes
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
+
+- 2026-12-17 — [KAD discovery investigation](../20_protocol/KAD_QUERY_COVERAGE.md) on `investigation/kad-query-coverage` from 715479f.
+  - Three isolated loopback scenarios reproduced in 20/20 runs each on 27a984b and 715479f. Routing can consume every keyword send opportunity. A single acknowledged copy can sit at the receiver. Repeated source requests can reach only an empty peer.
+  - The desired outcomes failed on both revisions in disposable snapshots. The unchanged #81 checkout passed formatting, strict Clippy and 324 tests. No changes to runtime, wire format or data.
+  - Next, track per-target send decisions and verify bounded progress under existing limits. Rerun the four matched cases after the 900-second keyword hold. Live SAM and mixed-client testing remain open.
 
 - 2026-12-17 — Optional SX1 v3 discovery on `feature/imule-peer-transfer`.
   - `sam.peer_source_exchange` defaults to false. With both peers advertising v3, accept one plain or packed answer for the selected file before admission. Never send peer lists or add learned destinations to KAD.
