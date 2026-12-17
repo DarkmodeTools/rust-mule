@@ -17,6 +17,7 @@ const LARGE_FILES: u32 = 1 << 4;
 #[derive(Clone, Copy)]
 pub(crate) struct Identity {
     user: [u8; 16],
+    pub(crate) source_exchange: bool,
     udp: [u8; I2P_DEST_LEN],
 }
 
@@ -24,8 +25,13 @@ impl Identity {
     pub(crate) fn new(stream: &[u8; I2P_DEST_LEN], udp: [u8; I2P_DEST_LEN]) -> Self {
         Self {
             user: md4::digest(stream),
+            source_exchange: false,
             udp,
         }
+    }
+
+    pub(crate) fn is_local(&self, dest: &[u8; I2P_DEST_LEN]) -> bool {
+        dest == &self.udp || md4::digest(dest) == self.user
     }
 
     pub(super) fn encode(&self, opcode: u8) -> Result<Vec<u8>> {
@@ -44,9 +50,10 @@ impl Identity {
         out.extend(self.udp);
         // SO_UNKNOWN, Unicode, receive compressed data, no share browsing.
         // No secure ident, multipacket, extended requests or crypt layer.
+        let sx = if self.source_exchange { 3 << 12 } else { 0 };
         for (id, value) in [
             (CLIENT, 0x3600_0000_u32),
-            (OPTIONS, (1 << 28) | (1 << 20) | (1 << 2)),
+            (OPTIONS, (1 << 28) | (1 << 20) | (1 << 2) | sx),
             (OPTIONS2, LARGE_FILES | 8),
             (COMPAT, 0),
         ] {
@@ -69,7 +76,12 @@ fn int(bytes: &mut &[u8], len: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(value))
 }
 
-pub(super) fn validate(opcode: u8, mut input: &[u8]) -> Result<()> {
+pub(super) struct Capabilities {
+    pub sx1_v3: bool,
+}
+
+pub(super) fn validate(opcode: u8, mut input: &[u8]) -> Result<Capabilities> {
+    let mut sx1_v3 = false;
     match opcode {
         HELLO if take(&mut input, 1)? == [16] => (),
         HELLO_ANSWER => (),
@@ -129,6 +141,7 @@ pub(super) fn validate(opcode: u8, mut input: &[u8]) -> Result<()> {
             CLIENT | COMPAT | OPTIONS if number.is_none() => {
                 return Err(invalid("invalid peer capability"));
             }
+            OPTIONS => sx1_v3 = number.is_some_and(|n| n >> 12 & 15 == 3),
             _ => (),
         }
     }
@@ -139,5 +152,5 @@ pub(super) fn validate(opcode: u8, mut input: &[u8]) -> Result<()> {
     {
         return Err(invalid("incomplete or trailing peer greeting"));
     }
-    Ok(())
+    Ok(Capabilities { sx1_v3 })
 }

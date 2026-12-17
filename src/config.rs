@@ -290,6 +290,8 @@ pub struct SamConfig {
     pub max_concurrent_transfer_streams: usize,
     /// Active file uploads. Waiting peers still count against the stream cap.
     pub max_active_uploads: std::num::NonZeroU16,
+    /// Request transient file-specific source hints from selected peers.
+    pub peer_source_exchange: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -451,6 +453,7 @@ impl Default for SamConfig {
             forward_port: default_forward_port(),
             control_timeout_secs: default_sam_control_timeout_secs(),
             max_concurrent_transfer_streams: default_sam_max_concurrent_transfer_streams(),
+            peer_source_exchange: false,
             max_active_uploads: std::num::NonZeroU16::new(4).expect("nonzero default"),
         }
     }

@@ -78,10 +78,13 @@ async fn staged_multipart_transfer_installs_the_indexed_hashset_before_reserving
         .await
         .unwrap();
     let (mut client, mut server) = tokio::io::duplex(1024);
-    let handler = tokio::spawn(async move {
-        handle_transfer_io(&mut server, Some("peer"), uploads, identity()).await
-    });
-    let available = peer::select_file(&mut client, &identity(), hash, size)
+    let mut local = identity();
+    local.source_exchange = true;
+    let handler =
+        tokio::spawn(
+            async move { handle_transfer_io(&mut server, Some("peer"), uploads, local).await },
+        );
+    let available = peer::select_file(&mut client, &local, hash, size)
         .await
         .unwrap();
     assert!(handle.peer_hashset(1, hash, size, None).await.unwrap());
@@ -123,7 +126,13 @@ async fn staged_multipart_transfer_installs_the_indexed_hashset_before_reserving
         .await
         .unwrap();
     assert!(!handle.peer_hashset(1, hash, size, None).await.unwrap());
-    peer::await_upload(&mut client, hash).await.unwrap();
+    assert!(available.source_exchange);
+    assert!(
+        peer::await_upload(&mut client, hash, available.source_exchange)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let block = handle
         .reserve_blocks_for_peer(1, "server".into(), 1, 65536)
         .await

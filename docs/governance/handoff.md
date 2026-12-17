@@ -5,6 +5,12 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-17 — Optional SX1 v3 discovery on `feature/imule-peer-transfer`.
+  - `sam.peer_source_exchange` defaults to false. With both peers advertising v3, accept one plain or packed answer for the selected file before admission. Never send peer lists or add learned destinations to KAD.
+  - Try at most 16 distinct hints once each within 30 minutes. Track up to 128 files and apply a 90-minute cooldown per tracked file and queried destination.
+  - Formatting, strict Clippy, 324 local tests and offline KAD smoke passed. Coverage includes zlib limits, malformed replies, missing replies, self filtering, expiry and KAD fallback.
+  - Next, verify queue timing and discovery with each live client. Standalone SX2 request lengths differ between the reference sender and receiver.
+
 - 2026-12-16 — Hashsets and upload admission on `feature/imule-peer-transfer` after integrating merged #80.
   - Index part hashes while hashing shared files. Validate 0x36 against slot ID, size, count, sentinel and root. Install missing sets on staged copies and recheck previously unchecked parts before reserving data.
   - Allow four active uploads by default and 120 seconds for queue admission. Restore relative waiting order for the same SAM destination and file within 60 seconds of transport loss. Keep no offline slot or durable peer history.

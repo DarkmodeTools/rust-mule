@@ -2,10 +2,12 @@
 //! The caller supplies an absolute timeout for each negotiation.
 mod hashes;
 mod hello;
+mod sources;
 use super::*;
 use crate::download::hash::PART_SIZE;
 use crate::upload::UploadService;
 pub(crate) use hello::Identity;
+pub(crate) use sources::Destination;
 
 const HELLO: u8 = 0x29;
 const HELLO_ANSWER: u8 = 0x30;
@@ -38,16 +40,20 @@ async fn expect<S: AsyncRead + Unpin>(stream: &mut S, opcode: u8) -> Result<Vec<
     Ok(packet.payload)
 }
 
-pub(crate) struct Availability(Vec<u8>);
+#[derive(Default)]
+pub(crate) struct Availability {
+    bitmap: Vec<u8>,
+    pub(crate) source_exchange: bool,
+}
 
 impl Availability {
     pub(crate) fn covers(&self, block: BlockRange) -> bool {
-        if self.0.is_empty() {
+        if self.bitmap.is_empty() {
             return true;
         }
         let mut parts = block.start / PART_SIZE as u64..=block.end / PART_SIZE as u64;
         parts.all(|part| {
-            self.0
+            self.bitmap
                 .get((part / 8) as usize)
                 .is_some_and(|b| b & (1 << (part % 8)) != 0)
         })
@@ -66,7 +72,10 @@ fn status(body: &[u8], hash: Ed2kFileHash, size: u64) -> Result<Availability> {
     {
         return Err(invalid("file status bitmap length mismatch"));
     }
-    Ok(Availability(body[24..].to_vec()))
+    Ok(Availability {
+        bitmap: body[24..].to_vec(),
+        ..Default::default()
+    })
 }
 
 pub(crate) async fn select_file<S: AsyncRead + AsyncWrite + Unpin>(
@@ -76,7 +85,7 @@ pub(crate) async fn select_file<S: AsyncRead + AsyncWrite + Unpin>(
     size: u64,
 ) -> Result<Availability> {
     send(stream, HELLO, local.encode(HELLO)?).await?;
-    hello::validate(HELLO_ANSWER, &expect(stream, HELLO_ANSWER).await?)?;
+    let caps = hello::validate(HELLO_ANSWER, &expect(stream, HELLO_ANSWER).await?)?;
     send(stream, REQUEST_NAME, hash.to_vec()).await?;
     let name = expect(stream, NAME_ANSWER).await?;
     if name.len() <= 18
@@ -86,12 +95,13 @@ pub(crate) async fn select_file<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(invalid("invalid filename reply"));
     }
     // Never use a remote filename as a path.
-    let available = if size > PART_SIZE as u64 {
+    let mut available = if size > PART_SIZE as u64 {
         send(stream, SET_FILE, hash.to_vec()).await?;
         status(&expect(stream, FILE_STATUS).await?, hash, size)?
     } else {
-        Availability(Vec::new())
+        Availability::default()
     };
+    available.source_exchange = local.source_exchange && caps.sx1_v3;
     Ok(available)
 }
 
@@ -102,21 +112,34 @@ pub(crate) use hashes::request_hashset;
 pub(crate) async fn await_upload<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     hash: Ed2kFileHash,
-) -> Result<()> {
+    mut ask_sources: bool,
+) -> Result<Vec<Destination>> {
+    if ask_sources {
+        write_packet(
+            stream,
+            &TransferPacket::new(PROTOCOL_EMULE, sources::REQUEST, hash.to_vec())?,
+        )
+        .await?;
+    }
     send(stream, START_UPLOAD, hash.to_vec()).await?;
-    for _ in 0..=128 {
-        let packet = read_limited(stream, 12).await?;
+    let mut hints = Vec::new();
+    let mut ranks = 0;
+    loop {
+        let packet = read_limited(stream, if ask_sources { sources::MAX_BODY } else { 12 }).await?;
         match (packet.protocol, packet.opcode, packet.payload.as_slice()) {
-            (PROTOCOL_EDONKEY, ACCEPT_UPLOAD, []) => return Ok(()),
+            (PROTOCOL_EDONKEY, ACCEPT_UPLOAD, []) => return Ok(hints),
             (PROTOCOL_EMULE, QUEUE_RANKING, [lo, hi, rest @ ..])
-                if rest.len() == 10 && (*lo != 0 || *hi != 0) =>
+                if rest.len() == 10 && (*lo != 0 || *hi != 0) && ranks < 128 =>
             {
-                continue;
+                ranks += 1;
+            }
+            (PROTOCOL_EMULE | PROTOCOL_PACKED, sources::ANSWER, _) if ask_sources => {
+                hints = sources::decode(packet, hash)?;
+                ask_sources = false;
             }
             _ => return Err(TransferError::UnexpectedOpcode(packet.opcode)),
         }
     }
-    Err(invalid("too many queue updates"))
 }
 
 pub(crate) async fn cancel<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<()> {
@@ -128,7 +151,7 @@ pub(crate) async fn begin_upload<S: AsyncRead + AsyncWrite + Unpin>(
     local: &Identity,
     uploads: &UploadService,
 ) -> Result<Ed2kFileHash> {
-    hello::validate(HELLO, &expect(stream, HELLO).await?)?;
+    let caps = hello::validate(HELLO, &expect(stream, HELLO).await?)?;
     send(stream, HELLO_ANSWER, local.encode(HELLO_ANSWER)?).await?;
     let hash: Ed2kFileHash = expect(stream, REQUEST_NAME)
         .await?
@@ -152,15 +175,25 @@ pub(crate) async fn begin_upload<S: AsyncRead + AsyncWrite + Unpin>(
         send(stream, FILE_STATUS, body).await?;
         start = read_limited(stream, 16).await?;
     }
-    if start.protocol == PROTOCOL_EDONKEY
-        && start.opcode == HASHSET_REQUEST
-        && start.payload == hash
-    {
-        let parts = uploads
-            .part_hashes(&hash)
-            .await
-            .ok_or_else(|| invalid("no indexed hashset"))?;
-        send(stream, HASHSET_ANSWER, hashes::encode(hash, &parts)).await?;
+    let mut allow_hashes = true;
+    let mut allow_sources = local.source_exchange && caps.sx1_v3;
+    while start.payload == hash {
+        match (start.protocol, start.opcode) {
+            (PROTOCOL_EDONKEY, HASHSET_REQUEST) if allow_hashes => {
+                allow_hashes = false;
+                let parts = uploads
+                    .part_hashes(&hash)
+                    .await
+                    .ok_or_else(|| invalid("no indexed hashset"))?;
+                send(stream, HASHSET_ANSWER, hashes::encode(hash, &parts)).await?;
+            }
+            (PROTOCOL_EMULE, sources::REQUEST) if allow_sources => {
+                // No redistributable sources. Like iMule with an empty list,
+                // continue without sending a peer list or exposing callers.
+                allow_sources = false;
+            }
+            _ => break,
+        }
         start = read_limited(stream, 16).await?;
     }
     if start.protocol != PROTOCOL_EDONKEY || start.opcode != START_UPLOAD || start.payload != hash {

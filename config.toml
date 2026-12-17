@@ -17,6 +17,8 @@ forward_port = 0
 control_timeout_secs = 120
 # Concurrent uploads. Other accepted peers wait in FIFO order.
 max_active_uploads = 4
+# Ask compatible peers for alternate I2P sources for the selected download.
+peer_source_exchange = false
 
 [kad]
 # Runtime bootstrap nodes file path (relative to `general.data_dir` unless absolute).

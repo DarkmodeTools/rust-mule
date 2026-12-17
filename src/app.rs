@@ -1,3 +1,4 @@
+mod peer_sources;
 use crate::{
     config::{Config, SamDatagramTransport},
     download::transfer::peer,
@@ -254,7 +255,8 @@ pub async fn run(config: Config, config_path: PathBuf) -> AppResult<()> {
 
     let my_dest = decode_sam_destination(&keys.pub_key, "sam")?;
     let transfer_dest = decode_sam_destination(&transfer_keys.pub_key, "sam transfer")?;
-    let peer_identity = peer::Identity::new(&transfer_dest, my_dest);
+    let mut peer_identity = peer::Identity::new(&transfer_dest, my_dest);
+    peer_identity.source_exchange = config.sam.peer_source_exchange;
     let mut hash_bytes = [0u8; 4];
     hash_bytes.copy_from_slice(&my_dest[..4]);
     let my_dest_hash: u32 = u32::from_le_bytes(hash_bytes);
@@ -667,6 +669,7 @@ async fn run_download_transfer_pump(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_search_by_file = HashMap::<String, Instant>::new();
     let mut source_round = 0usize;
+    let mut exchange = peer_sources::Exchange::default();
 
     loop {
         ticker.tick().await;
@@ -704,6 +707,7 @@ async fn run_download_transfer_pump(
             }
             true
         });
+        exchange.retain_downloads(&downloads);
         let pos = downloads.partition_point(|d| d.part_number <= cursor);
         downloads.rotate_left(pos);
         last_search_by_file.retain(|_, at| at.elapsed() < SEARCH_MIN_INTERVAL);
@@ -745,8 +749,12 @@ async fn run_download_transfer_pump(
             };
             // Rotate through candidates so an unavailable first source
             // cannot prevent trying a peer with the requested part.
-            let Some(source) = sources.get(source_round.wrapping_sub(1) % sources.len().max(1))
-            else {
+            let Some(candidate) = exchange.select(
+                file_id,
+                &sources,
+                source_round.wrapping_sub(1),
+                &peer_identity,
+            ) else {
                 let file_key = file_id.to_hex_lower();
                 let now = Instant::now();
                 let should_search = last_search_by_file
@@ -763,8 +771,6 @@ async fn run_download_transfer_pump(
                 }
                 continue;
             };
-            let peer_id = source.source_id.to_hex_lower();
-            let peer_dest = crate::i2p::b64::encode(&source.tcp_dest);
 
             // A ranked peer can wait without stalling unrelated downloads.
             cursor = d.part_number;
@@ -773,10 +779,7 @@ async fn run_download_transfer_pump(
             let slot = d.part_number;
             let selected = d.file_hash_md4_hex.clone();
             let task = sessions.spawn(async move {
-                if let Err(err) = peer
-                    .download(handle, d, peer_id, peer_dest, file_hash)
-                    .await
-                {
+                if let Err(err) = peer.download(handle, d, candidate, file_hash).await {
                     tracing::debug!(error=%err,part=slot,"peer session ended");
                 }
             });
@@ -800,13 +803,14 @@ impl PeerTarget {
         &self,
         download_handle: crate::download::DownloadServiceHandle,
         d: crate::download::DownloadSummary,
-        peer_id: String,
-        peer_dest: String,
+        candidate: peer_sources::Candidate,
         file_hash: crate::kad::KadId,
     ) -> AppResult<()> {
         const MAX_BLOCKS_PER_SESSION: usize = 4;
         const BLOCK_SIZE: u64 = 64 * 1024;
         const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+        let peer_id = candidate.peer_id;
+        let peer_dest = crate::i2p::b64::encode(&candidate.dest);
         let needs_hashes = download_handle
             .peer_hashset(d.part_number, file_hash.0, d.file_size, None)
             .await?;
@@ -840,8 +844,19 @@ impl PeerTarget {
                 .peer_hashset(d.part_number, file_hash.0, d.file_size, Some(parts))
                 .await?;
         }
-        tokio::time::timeout(QUEUE_WAIT, peer::await_upload(&mut stream, file_hash.0))
-            .await
+        let reply = candidate.reply.filter(|_| available.source_exchange);
+        let mut admission = tokio::time::timeout(
+            QUEUE_WAIT,
+            peer::await_upload(&mut stream, file_hash.0, reply.is_some()),
+        )
+        .await;
+        if let Some(tx) = reply {
+            let _ = tx.send(match &mut admission {
+                Ok(Ok(hints)) => std::mem::take(hints),
+                _ => Vec::new(),
+            });
+        }
+        admission
             .map_err(|_| AppError::InvalidState("upload queue timed out".into()))?
             .map_err(|e| AppError::InvalidState(e.to_string()))?;
         // Only one request is outstanding. Commit each completed lease
@@ -1728,7 +1743,7 @@ mod tests {
         peer::select_file(&mut client, &identity(), hash, 5)
             .await
             .unwrap();
-        peer::await_upload(&mut client, hash).await.unwrap();
+        peer::await_upload(&mut client, hash, false).await.unwrap();
         let packet = crate::download::transfer::request_block(&mut client, hash, blocks[0])
             .await
             .unwrap();

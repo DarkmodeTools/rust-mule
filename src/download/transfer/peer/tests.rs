@@ -29,7 +29,19 @@ fn greeting(options2: u16) -> Vec<u8> {
 #[test]
 fn hello_layout_capabilities_and_bounded_parsing() {
     let answer = greeting(0xc38);
-    hello::validate(0x30, &answer).unwrap();
+    assert!(hello::validate(0x30, &answer).unwrap().sx1_v3);
+    let mut local = identity();
+    assert!(
+        !hello::validate(0x30, &local.encode(0x30).unwrap())
+            .unwrap()
+            .sx1_v3
+    );
+    local.source_exchange = true;
+    assert!(
+        hello::validate(0x30, &local.encode(0x30).unwrap())
+            .unwrap()
+            .sx1_v3
+    );
     let mut request = vec![16];
     request.extend_from_slice(&answer);
     hello::validate(0x29, &request).unwrap();
@@ -106,7 +118,7 @@ async fn file_selection_status_and_rank_precede_acceptance() {
         start: size - 2,
         end: size - 1
     }));
-    await_upload(&mut client, HASH).await.unwrap();
+    await_upload(&mut client, HASH, false).await.unwrap();
     cancel(&mut client).await.unwrap();
     remote.await.unwrap();
 }
@@ -233,13 +245,14 @@ async fn slow_queue_outlives_a_block_lease_and_cancelled_waits_release_capacity(
             .unwrap()
     };
     let local = async {
-        let wait = await_upload(&mut client, HASH);
+        let wait = await_upload(&mut client, HASH, false);
         tokio::pin!(wait);
         assert!(timeout(Duration::from_secs(35), &mut wait).await.is_err());
         drop(slot);
-        wait.await.unwrap();
+        wait.await.unwrap()
     };
-    let (active, ()) = tokio::join!(remote, local);
+    let (active, hints) = tokio::join!(remote, local);
+    assert!(hints.is_empty());
     let (_client, mut server) = duplex(256);
     assert!(
         timeout(
