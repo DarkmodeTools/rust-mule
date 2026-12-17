@@ -25,15 +25,15 @@ If reviewing code:
 - Prefer 80–150 lines max per read
 - Use `rg -n` to pinpoint, then `sed` a small window
 - Avoid `sed -n '1,320p'` style unless necessary
-- Read `handoff.md` before doing anything
-- After each meaningful change (or after tests run), update `handoff.md` with:
+- Read `docs/governance/handoff.md` before doing anything
+- After each meaningful change (or after tests run), update `docs/governance/handoff.md` with:
   - status
   - decisions
   - next steps
   - change log entry
 - Keep updates short and factual
 - Write/update tests where applicable
-- Run `cargo fmt`
+- For Rust changes, run `cargo fmt --all` followed by `cargo fmt --all -- --check` from the root before committing or pushing. Include the formatter output. If unavailable, report the gap and verify formatting before merge.
 - Run `cargo clippy --all-targets --all-features`
 - Run `cargo test`
 - After each iteration: commit and push to remote
@@ -41,6 +41,71 @@ If reviewing code:
 - If assumptions are unclear, ask before coding
 
 ---
+
+The following shared standards apply within the review and change permissions above. Run each required review skill in a separate pass.
+
+## Engineering principles
+
+- YAGNI: implement only requirements needed by the current milestone. No speculative features or extension points.
+- KISS: prefer straightforward, readable solutions and small, focused changes.
+- Prefer the language's standard library and native platform APIs before adding dependencies. Justify each new dependency.
+- No obtuse abstractions: introduce an abstraction only when concrete use cases demonstrate its value. Prefer explicit control flow and descriptive names.
+- Test observable behavior and document important tradeoffs.
+
+## Development workflow
+
+- Work in small, independently reviewable slices.
+- Run applicable formatters, linters and tests before committing.
+- Report checks that could not be run and never claim unverified success.
+- Keep documentation current and do not weaken acceptance checks to pass CI.
+
+## Testing and quality assurance
+
+- All new and modified code must be covered by meaningful automated tests appropriate to its behavior and risk. Testing is part of the definition of done.
+- Write unit tests for isolated logic, including relevant edge cases and failure paths.
+- Write integration tests where components, services, persistence or external interfaces interact.
+- Add regression tests for bug fixes wherever applicable and demonstrate the original failure before the fix when practical.
+- Use Playwright for end-to-end tests when browser-based user journeys require validation. Prioritize critical workflows over exhaustive UI coverage.
+- Prefer deterministic tests of observable behavior over implementation details. Avoid unnecessary mocks, brittle tests and arbitrary coverage targets.
+- Run relevant tests before committing and keep applicable CI test gates enabled. Explicitly report any tests that cannot be executed or justified exceptions and never claim unverified success.
+
+## Code quality and architecture
+
+- Follow DRY where duplication represents the same knowledge or business rule. Do not introduce abstractions merely to eliminate similar-looking code.
+- Give each module a clear responsibility.
+- Prefer composition over inheritance where appropriate.
+- Handle errors explicitly. Never silently swallow failures.
+- Prefer immutable data where practical and minimise shared mutable state.
+- Comments should explain intent, constraints and reasoning rather than restate the code.
+- Avoid premature optimisation. Measure before introducing complexity for performance reasons.
+
+## Security and dependency management
+
+- Design for security and privacy by default.
+- Follow the principle of least privilege.
+- Never commit secrets, credentials or sensitive personal information.
+- Validate untrusted input at system boundaries.
+- Never disable security controls to work around implementation problems.
+- Evaluate dependencies for necessity, maintenance status, security and licence compatibility.
+- Avoid unnecessary collection, retention or transmission of user data.
+
+## Change management
+
+- Stay within the agreed scope of the task.
+- Do not introduce unrelated refactoring or formatting changes.
+- Do not silently change public contracts, APIs or established behaviour.
+- Document breaking changes and provide migration guidance where applicable.
+- Preserve existing functionality unless its removal is explicitly requested.
+- Remove obsolete code rather than leaving commented-out implementations.
+- When requirements are ambiguous and the decision has significant consequences, request clarification rather than inventing requirements.
+
+## Documentation and observability
+
+- Keep documentation, architecture descriptions and implementation aligned.
+- Document significant architectural decisions and their rationale.
+- Provide actionable error messages with sufficient diagnostic context.
+- Use appropriate structured logging where applicable.
+- Never expose secrets or sensitive information through logs or error messages.
 
 ## Rust-Mule Development Rules
 
@@ -122,6 +187,9 @@ For each:
 
 ---
 
+- For manifest changes, run `cargo metadata --format-version 1` and verify with `cargo metadata --locked --format-version 1`. Review lockfile changes and preserve unrelated versions.
+- For UI changes, run `npm run format:check` in `ui/` and use `npm run test:ui:smoke` there for affected browser journeys.
+
 ## Coding Style & Naming Conventions
 
 - Use standard Rust formatting (rustfmt defaults)
@@ -134,7 +202,7 @@ For each:
 
 ---
 
-## Testing Guidelines
+## Protocol testing guidelines
 
 - Use `#[cfg(test)] mod tests` in relevant modules or create `tests/` integration tests
 - Name test functions descriptively (e.g., `parses_nodes_dat`)
@@ -168,11 +236,13 @@ For each:
 
 ## Definition of Done (before commit)
 
-- `cargo fmt` produces no changes
+- Agreed scope is complete, documentation is current, and security and compatibility have been reviewed. Report assumptions, limitations and unverified checks.
+- Applicable builds and checks pass with no unrelated changes.
+- `cargo fmt --all -- --check` passes
 - `cargo clippy --all-targets --all-features` has no warnings (or warnings are explicitly justified)
 - `cargo test` passes
 - No public API changes unless explicitly stated
-- `handoff.md` updated with:
+- `docs/governance/handoff.md` updated with:
   - current status
   - decisions made
   - next steps
