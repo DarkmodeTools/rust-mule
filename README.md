@@ -140,7 +140,7 @@ Runtime state lives under `data/` (gitignored):
 - `docs/api_curl.md`: curl examples for API testing
 - `docs/TODO.md`: normalized backlog by subsystem
 - `docs/TASKS.md`: current prioritized execution plan
-- `docs/handoff.md`: rolling status log for continuation between sessions
+- `docs/governance/handoff.md`: rolling status log for continuation between sessions
 - `site/`: VitePress configuration used by GitHub Pages builds
 
 ## Utility Scripts
