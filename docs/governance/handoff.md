@@ -5,6 +5,10 @@ Last Reviewed: 2026-03-20
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-17 — Aligned AGENTS.md with DarkmodeTools engineering standards and corrected the README handoff path.
+  - Preserved review permissions, architectural invariants and protocol checks. No runtime changes.
+  - Next step is PR review. Cargo and UI checks were not run for these documentation edits.
+
 - 2026-12-16 — Opt-in staged downloads on `feature/imule-download-engine` from merged #79.
   - Set `general.download_storage = "imule"` to resume existing slots under `data_dir/imule`. Native JSON remains the default. Keep the workspace locked and retain all staged files. Create, cancel and delete are disabled in this mode.
   - Sync received bytes before saving binary gaps. Recheck newly closed parts and verify the source and incoming copy before recording completion in the workspace's binary `known.met`.
