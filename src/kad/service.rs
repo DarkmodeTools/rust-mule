@@ -250,6 +250,8 @@ struct KeywordHitState {
 
 #[derive(Debug, Clone)]
 struct SourceProbeState {
+    // Least recently queried first. Only successful sends move a peer.
+    recent_search_peers: Vec<KadId>,
     first_publish_sent_at: Option<Instant>,
     first_search_sent_at: Option<Instant>,
     first_publish_res_at: Option<Instant>,
@@ -606,7 +608,7 @@ async fn handle_command(
                         .map(|m| m.len())
                         .unwrap_or(0);
                     let publish_enabled = job.publish.is_some();
-                    let state = if job.want_search || (publish_enabled && !job.got_publish_ack) {
+                    let state = if job.want_search || publish_enabled {
                         "running"
                     } else {
                         "complete"
@@ -751,7 +753,16 @@ async fn send_search_sources(
     }
 
     let now = Instant::now();
-    let peers = closest_peers_with_fallback(svc, file, 8, 3, 0);
+    let mut peers = closest_peers_with_fallback(svc, file, 8, 3, 0);
+    if let Some(state) = svc.source_probe_by_file.get(&file) {
+        peers.sort_by_key(|peer| {
+            state
+                .recent_search_peers
+                .iter()
+                .position(|id| id.0 == peer.client_id)
+        });
+    }
+    let mut skipped = 0u64;
     let mut skipped_version = 0u64;
     let mut sent = 0u64;
     let mut send_fail = 0u64;
@@ -783,7 +794,7 @@ async fn send_search_sources(
         {
             Ok(Some(request_id)) => Some(request_id),
             Ok(None) => {
-                send_fail += 1;
+                skipped += 1;
                 continue;
             }
             Err(err) => {
@@ -809,8 +820,16 @@ async fn send_search_sources(
             );
         }
         mark_source_search_sent(svc, file, now);
+        if let Some(state) = svc.source_probe_by_file.get_mut(&file) {
+            let recent = &mut state.recent_search_peers;
+            recent.retain(|id| id.0 != p.client_id);
+            if recent.len() >= 32 {
+                recent.remove(0);
+            }
+            recent.push(KadId(p.client_id));
+        }
     }
-    svc.stats_window.source_search_batch_candidates += sent + skipped_version + send_fail;
+    svc.stats_window.source_search_batch_candidates += sent + skipped_version + skipped + send_fail;
     svc.stats_window.source_search_batch_skipped_version += skipped_version;
     svc.stats_window.source_search_batch_sent += sent;
     svc.stats_window.source_search_batch_send_fail += send_fail;
@@ -818,8 +837,9 @@ async fn send_search_sources(
     tracing::info!(
         event = "send_search_source_req_batch",
         file = %crate::logging::redact_hex(&file.to_hex_lower()),
-        candidates = sent + skipped_version + send_fail,
+        candidates = sent + skipped_version + skipped + send_fail,
         skipped_version,
+        skipped,
         sent,
         send_fail,
         "sent SEARCH_SOURCE_REQ"
@@ -1024,7 +1044,18 @@ async fn progress_keyword_jobs(
     }
 
     let now = Instant::now();
-    let keys: Vec<KadId> = svc.keyword_jobs.keys().copied().collect();
+    // Give overdue jobs priority when multiple targets compete for the same slot.
+    let mut keys: Vec<KadId> = svc.keyword_jobs.keys().copied().collect();
+    keys.sort_by_key(|k| {
+        let j = &svc.keyword_jobs[k];
+        [
+            j.want_search.then_some(j.next_search_at),
+            j.publish.as_ref().map(|_| j.next_publish_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    });
     for k in keys {
         let expired = svc
             .keyword_jobs
@@ -1034,14 +1065,6 @@ async fn progress_keyword_jobs(
             svc.keyword_jobs.remove(&k);
             continue;
         }
-        // Publish can stop early once any peer acks it; search may continue.
-        if let Some(j) = svc.keyword_jobs.get_mut(&k)
-            && j.got_publish_ack
-        {
-            j.publish = None;
-            j.sent_to_publish.clear();
-        }
-
         progress_keyword_job(svc, sock, crypto, cfg, k, now).await?;
     }
     Ok(())
@@ -1059,8 +1082,24 @@ async fn progress_keyword_job(
         return Ok(());
     };
 
+    // An ACK establishes acceptance, not coverage. Try another distinct holder
+    // when available, without waiting for every peer to respond.
+    if job.got_publish_ack
+        && job.publish.is_some()
+        && (job.sent_to_publish.len() >= 2
+            || !closest_peers_with_fallback(svc, keyword, 32, 3, 0)
+                .iter()
+                .any(|p| !job.sent_to_publish.contains(&p.udp_dest_b64())))
+    {
+        job.publish = None;
+    }
     let needs_work = job.want_search || job.publish.is_some();
-    if needs_work && now >= job.next_lookup_at {
+    // If maintenance itself ran late, do not let the next routing round
+    // consume the slot owed to a previously deferred action. Leave lookup
+    // due for the following turn. Initial lookups still run first.
+    let action_overdue = (job.want_search && job.next_search_at < job.next_lookup_at)
+        || (job.publish.is_some() && job.next_publish_at < job.next_lookup_at);
+    if needs_work && now >= job.next_lookup_at && !action_overdue {
         // Targeted lookup toward the keyword ID to discover closer nodes.
         let req_min = Duration::from_secs(cfg.req_min_interval_secs.max(1));
         let alpha = cfg.alpha.max(1);
@@ -1085,7 +1124,9 @@ async fn progress_keyword_job(
         return Ok(());
     }
 
-    if now < job.next_search_at && now < job.next_publish_at {
+    if (!job.want_search || now < job.next_search_at)
+        && (job.publish.is_none() || now < job.next_publish_at)
+    {
         svc.keyword_jobs.insert(keyword, job);
         return Ok(());
     }
@@ -1140,11 +1181,21 @@ async fn progress_keyword_job(
                 "sent SEARCH_KEY_REQ (job)"
             );
         }
-        job.next_search_at = now + KEYWORD_JOB_ACTION_EVERY;
+        // Keep a deferred batch eligible on the next maintenance turn.
+        // Once all candidates have been contacted, resume normal cadence.
+        job.next_search_at = now
+            + if sent == 0
+                && peers
+                    .iter()
+                    .any(|p| !job.sent_to_search.contains(&p.udp_dest_b64()))
+            {
+                Duration::from_secs(1)
+            } else {
+                KEYWORD_JOB_ACTION_EVERY
+            };
     }
 
     if let Some(pubspec) = job.publish.as_ref()
-        && !job.got_publish_ack
         && now >= job.next_publish_at
     {
         let mut sent = 0usize;
@@ -1153,8 +1204,8 @@ async fn progress_keyword_job(
             if sent >= KEYWORD_JOB_ACTION_BATCH {
                 break;
             }
-            if p.kad_version < 2 {
-                continue;
+            if job.got_publish_ack && job.sent_to_publish.len() >= 2 {
+                break;
             }
             let dest = p.udp_dest_b64();
             if job.sent_to_publish.contains(&dest) {
@@ -1200,7 +1251,12 @@ async fn progress_keyword_job(
                 "sent PUBLISH_KEY_REQ (job)"
             );
         }
-        job.next_publish_at = now + KEYWORD_JOB_ACTION_EVERY;
+        job.next_publish_at = now
+            + if job.sent_to_publish.len() < peers.len().min(2) {
+                Duration::from_secs(1)
+            } else {
+                KEYWORD_JOB_ACTION_EVERY
+            };
     }
 
     svc.keyword_jobs.insert(keyword, job);
@@ -2192,6 +2248,7 @@ async fn send_kad2_packet(
             && (t.request_opcode == opcode
                 || (is_search_request(t.request_opcode) && is_search_request(opcode)))
     }) {
+        tracing::debug!(opcode, target = %crate::logging::redact_hex(&target.to_hex_lower()), decision = "pending", "KAD send skipped");
         return Ok(None);
     }
     let target_kad_id = KadId(node.client_id);
@@ -2217,7 +2274,14 @@ async fn send_kad2_packet(
     };
 
     let class = outbound_class_for_opcode(opcode);
+    let delayed = svc.stats_window.outbound_shaper_delayed;
     if !shaper_send(svc, sock, cfg, class, &dest, &out, opcode).await? {
+        let decision = if svc.stats_window.outbound_shaper_delayed != delayed {
+            "paced"
+        } else {
+            "cap"
+        };
+        tracing::debug!(opcode, target = %crate::logging::redact_hex(&target.to_hex_lower()), decision, "KAD send skipped");
         return Ok(None);
     }
     Ok(track_outgoing_request(

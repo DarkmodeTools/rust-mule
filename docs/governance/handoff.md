@@ -5,8 +5,13 @@ Last Reviewed: 2026-12-18
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
 
+- 2026-12-18 — KAD discovery on `fix/kad-discovery-progress` after #81.
+  - Give deferred keyword work another turn under the existing shaper, including when a late tick overlaps a routing round. After the first matched ACK, aim for two distinct publication sends when possible. This does not guarantee two stored replicas.
+  - Prefer unqueried and then least recently queried source peers per file. Retain up to 32 IDs per existing bounded probe entry. Pacing, pending duplicates and caps no longer count as source search transport failures. No new timers, persistent state or protocol changes.
+  - Formatting, strict Clippy, 330 tests and offline KAD smoke passed. Six paused-time regressions passed in 20 consecutive runs. See the PR for paired captures and the Mule Doctor matrix. Live SAM and mixed-client qualification remain open.
+
 - 2026-12-18 — Merged main into #81, retaining both handoff histories.
-  - Formatting check, strict Clippy and 324 tests passed. Paired loopback capture in progress. Live interoperability remains open.
+  - Formatting check, strict Clippy and 324 tests passed. Paired loopback captures matched 40 replies each with zero overdue, unmatched or expired requests. Both builds missed reverse discovery after the capture. #81 merged as a1f0d1a. Live interoperability remains open.
 
 - 2026-12-17 — Optional SX1 v3 discovery on `feature/imule-peer-transfer`.
   - `sam.peer_source_exchange` defaults to false. With both peers advertising v3, accept one plain or packed answer for the selected file before admission. Never send peer lists or add learned destinations to KAD.
