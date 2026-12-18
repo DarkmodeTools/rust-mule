@@ -1,9 +1,12 @@
 Status: ACTIVE
-Last Reviewed: 2026-03-20
+Last Reviewed: 2026-12-18
 
 # Handoff / Continuation Notes
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
+
+- 2026-12-18 — Merged main into #81, retaining both handoff histories.
+  - Formatting check, strict Clippy and 324 tests passed. Paired loopback capture in progress. Live interoperability remains open.
 
 - 2026-12-17 — Optional SX1 v3 discovery on `feature/imule-peer-transfer`.
   - `sam.peer_source_exchange` defaults to false. With both peers advertising v3, accept one plain or packed answer for the selected file before admission. Never send peer lists or add learned destinations to KAD.
@@ -16,6 +19,10 @@ This file exists because chat sessions are not durable project memory. In the ne
   - Allow four active uploads by default and 120 seconds for queue admission. Restore relative waiting order for the same SAM destination and file within 60 seconds of transport loss. Keep no offline slot or durable peer history.
   - Local formatting, strict Clippy, 317 tests and offline KAD smoke passed. The in-memory multipart transfer reused a repaired cache, installed the hashset, restarted storage and verified the published file. Queue tests covered cancellation, promotion, limits, reconnect identity and expiry.
   - Next, exercise both directions with each live iMule client. Confirm packed responses, queue callbacks and timing. Credit-based ranking remains open.
+
+- 2026-12-17 — Aligned AGENTS.md with DarkmodeTools engineering standards and corrected the README handoff path.
+  - Preserved review permissions, architectural invariants and protocol checks. No runtime changes.
+  - Next step is PR review. Cargo and UI checks were not run for these documentation edits.
 
 - 2026-12-16 — Opt-in staged downloads on `feature/imule-download-engine` from merged #79.
   - Set `general.download_storage = "imule"` to resume existing slots under `data_dir/imule`. Native JSON remains the default. Keep the workspace locked and retain all staged files. Create, cancel and delete are disabled in this mode.
