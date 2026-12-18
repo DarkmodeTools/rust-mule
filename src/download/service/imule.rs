@@ -12,7 +12,12 @@ use std::sync::Arc;
 
 pub(super) type Workspace = Arc<LegacyWorkspace>;
 
-pub(super) async fn open(root: PathBuf) -> Result<(Workspace, Vec<RecoveredDownload>)> {
+pub(super) struct Opened {
+    pub workspace: Workspace,
+    pub needs_hashset: HashSet<u16>,
+}
+
+pub(super) async fn open(root: PathBuf) -> Result<(Opened, Vec<RecoveredDownload>)> {
     tokio::task::spawn_blocking(move || {
         let read_error = |source| DownloadStoreError::ReadDir {
             path: root.clone(),
@@ -38,6 +43,7 @@ pub(super) async fn open(root: PathBuf) -> Result<(Workspace, Vec<RecoveredDownl
                 })?;
             slots.push((slot.to_owned(), number));
         }
+        let mut needs_hashset = HashSet::new();
         let mut recovered = Vec::new();
         for (slot, part_number) in slots {
             let part = workspace.repair(&slot).map_err(read_error)?;
@@ -55,6 +61,11 @@ pub(super) async fn open(root: PathBuf) -> Result<(Workspace, Vec<RecoveredDownl
             #[cfg(not(unix))]
             if state != PartState::Completing {
                 workspace.detach_payload(&slot).map_err(read_error)?;
+            }
+            if record.part_hashes.is_empty()
+                && crate::download::hash::part_count(record.file_size()).is_some_and(|n| n > 0)
+            {
+                needs_hashset.insert(part_number);
             }
             let mut missing_ranges = record.missing_ranges().to_vec();
             merge_ranges(&mut missing_ranges);
@@ -79,7 +90,13 @@ pub(super) async fn open(root: PathBuf) -> Result<(Workspace, Vec<RecoveredDownl
                 },
             });
         }
-        Ok((Arc::new(workspace), recovered))
+        Ok((
+            Opened {
+                workspace: Arc::new(workspace),
+                needs_hashset,
+            },
+            recovered,
+        ))
     })
     .await?
 }
@@ -148,4 +165,64 @@ pub(super) async fn publish(
         ws.publish_download(slot, &target, found)
     })
     .await
+}
+
+// Keep hashset writes inside the actor. A stale session must not mutate
+// another slot, a paused job, or a download that already has live leases.
+pub(super) struct HashsetRequest {
+    pub part_number: u16,
+    pub id: [u8; 16],
+    pub size: u64,
+    pub parts: Option<Vec<[u8; 16]>>,
+    pub reply: oneshot::Sender<Result<bool>>,
+}
+
+pub(super) async fn hashset_request(
+    request: HashsetRequest,
+    downloads: &mut std::collections::BTreeMap<u16, ManagedDownload>,
+    legacy: &mut Option<Opened>,
+) {
+    let HashsetRequest {
+        part_number,
+        id,
+        size,
+        parts,
+        reply,
+    } = request;
+    let result = async {
+        let d = downloads
+            .get_mut(&part_number)
+            .ok_or(DownloadError::NotFound(part_number))?;
+        if d.met.file_size != size
+            || parse_hex_hash(&d.met.file_hash_md4_hex)? != id
+            || !matches!(d.met.state, PartState::Queued | PartState::Downloading)
+        {
+            return Err(DownloadError::InvalidInput("file selection changed".into()));
+        }
+        let pending = legacy
+            .as_mut()
+            .filter(|opened| opened.needs_hashset.contains(&part_number));
+        let Some(parts) = parts else {
+            return Ok(pending.is_some());
+        };
+        let opened =
+            pending.ok_or_else(|| DownloadError::InvalidInput("unsolicited hashset".into()))?;
+        if !d.leases.is_empty() || !d.met.inflight_ranges.is_empty() {
+            return Err(DownloadError::InvalidInput(
+                "cannot install hashes during transfer".into(),
+            ));
+        }
+        let mut gaps = edit(&opened.workspace, &d.met_path, move |ws, slot| {
+            ws.install_hashset(slot, parts)
+        })
+        .await?;
+        merge_ranges(&mut gaps);
+        d.met.missing_ranges = gaps;
+        d.met.downloaded_bytes = received_bytes(&d.met);
+        d.met.updated_unix_secs = now_secs();
+        opened.needs_hashset.remove(&part_number);
+        Ok(false)
+    }
+    .await;
+    let _ = reply.send(result);
 }

@@ -26,6 +26,14 @@ macro_rules! inflate_bail {
 }
 
 pub fn inflate_zlib(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    inflate_stream(src, max_out, false)
+}
+
+pub(crate) fn inflate_transfer(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    inflate_stream(src, max_out, true)
+}
+
+fn inflate_stream(src: &[u8], max_out: usize, require_end: bool) -> Result<Vec<u8>> {
     if src.len() < 2 + 4 {
         inflate_bail!("zlib stream too small: {} bytes", src.len());
     }
@@ -77,6 +85,9 @@ pub fn inflate_zlib(src: &[u8], max_out: usize) -> Result<Vec<u8>> {
     let a2 = br.read_bits(8)? as u8;
     let a3 = br.read_bits(8)? as u8;
     let expected = u32::from_be_bytes([a0, a1, a2, a3]);
+    if require_end && (br.pos != br.b.len() || br.bitcnt != 0) {
+        inflate_bail!("trailing data after compressed block");
+    }
     let got = adler32(&out);
     if expected != got {
         inflate_bail!("adler32 mismatch: expected={expected:08x} got={got:08x}");

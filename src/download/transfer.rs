@@ -1,3 +1,5 @@
+mod fragments;
+pub(crate) mod peer;
 use crate::download::protocol::{self, Ed2kFileHash};
 use crate::download::service::{BlockRange, InboundPacket};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -141,6 +143,13 @@ pub async fn read_packet<R>(reader: &mut R) -> Result<TransferPacket>
 where
     R: AsyncRead + Unpin,
 {
+    read_limited(reader, MAX_TRANSFER_PACKET_SIZE).await
+}
+
+async fn read_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<TransferPacket> {
     let mut header = [0u8; PACKET_HEADER_SIZE];
     reader.read_exact(&mut header).await?;
     ensure_supported_protocol(header[0])?;
@@ -153,7 +162,12 @@ where
             limit: MAX_TRANSFER_PACKET_SIZE,
             actual: usize::MAX,
         })?;
-    ensure_packet_size(payload_len)?;
+    if payload_len > limit {
+        return Err(TransferError::PacketTooLarge {
+            limit,
+            actual: payload_len,
+        });
+    }
     let mut payload = vec![0u8; payload_len];
     reader.read_exact(&mut payload).await?;
     Ok(TransferPacket {
@@ -184,14 +198,11 @@ where
     let request = TransferPacket::requestparts(file_hash, &[block])?;
     write_packet(stream, &request).await?;
 
-    let response = read_packet(stream).await?;
-    match response.opcode {
-        protocol::OP_SENDINGPART | protocol::OP_COMPRESSEDPART => Ok(InboundPacket {
-            opcode: response.opcode,
-            payload: response.payload,
-        }),
-        other => Err(TransferError::UnexpectedOpcode(other)),
-    }
+    fragments::receive(stream, file_hash, block).await
+}
+
+fn invalid(message: &'static str) -> TransferError {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
 }
 
 fn ensure_supported_protocol(protocol: u8) -> Result<()> {

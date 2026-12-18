@@ -1,9 +1,24 @@
 Status: ACTIVE
-Last Reviewed: 2026-03-20
+Last Reviewed: 2026-12-18
 
 # Handoff / Continuation Notes
 
 This file exists because chat sessions are not durable project memory. In the next session, start here, then check `git log` on `main` and the active feature branch(es).
+
+- 2026-12-18 — Merged main into #81, retaining both handoff histories.
+  - Formatting check, strict Clippy and 324 tests passed. Paired loopback capture in progress. Live interoperability remains open.
+
+- 2026-12-17 — Optional SX1 v3 discovery on `feature/imule-peer-transfer`.
+  - `sam.peer_source_exchange` defaults to false. With both peers advertising v3, accept one plain or packed answer for the selected file before admission. Never send peer lists or add learned destinations to KAD.
+  - Try at most 16 distinct hints once each within 30 minutes. Track up to 128 files and apply a 90-minute cooldown per tracked file and queried destination.
+  - Formatting, strict Clippy, 324 local tests and offline KAD smoke passed. Coverage includes zlib limits, malformed replies, missing replies, self filtering, expiry and KAD fallback.
+  - Next, verify queue timing and discovery with each live client. Standalone SX2 request lengths differ between the reference sender and receiver.
+
+- 2026-12-16 — Hashsets and upload admission on `feature/imule-peer-transfer` after integrating merged #80.
+  - Index part hashes while hashing shared files. Validate 0x36 against slot ID, size, count, sentinel and root. Install missing sets on staged copies and recheck previously unchecked parts before reserving data.
+  - Allow four active uploads by default and 120 seconds for queue admission. Restore relative waiting order for the same SAM destination and file within 60 seconds of transport loss. Keep no offline slot or durable peer history.
+  - Local formatting, strict Clippy, 317 tests and offline KAD smoke passed. The in-memory multipart transfer reused a repaired cache, installed the hashset, restarted storage and verified the published file. Queue tests covered cancellation, promotion, limits, reconnect identity and expiry.
+  - Next, exercise both directions with each live iMule client. Confirm packed responses, queue callbacks and timing. Credit-based ranking remains open.
 
 - 2026-12-17 — Aligned AGENTS.md with DarkmodeTools engineering standards and corrected the README handoff path.
   - Preserved review permissions, architectural invariants and protocol checks. No runtime changes.
@@ -20,6 +35,12 @@ This file exists because chat sessions are not durable project memory. In the ne
   - Hold the application lock across the session. Sync temporary siblings and rename each one atomically. Rotate validated metadata before primary replacement. Protect the only good backup or hashset and leave the native queue separate.
   - Local formatting, Clippy with warnings denied, 294 tests and offline KAD smoke passed. Fault injection covered partial writes and interruption after rotation. A separate process verified contention, lock release on exit, backup recovery and unchanged source checksums and timestamps.
   - Next, connect explicit storage selection to download progress and recheck final IDs before publication. Advisory locking does not exclude iMule. Live client handoff remains unverified.
+
+- 2026-12-16 — First peer transfer session on `feature/imule-peer-transfer` from #79, independent of #80.
+  - Require the iMule greeting, file choice and upload acceptance before requesting data. Negotiate a single file per stream. Rotate candidate sources and lease one block at a time after connection.
+  - Send roughly 10 KiB fragments. Reassemble within the requested range and decompress only a complete compressed stream for a live peer lease. A timeout drops partial bytes.
+  - Local formatting, strict Clippy, 302 tests and offline KAD smoke passed. Fixtures cover both greeting formats, queue rank, a six-frame 64 KiB split, 64-bit offsets, corruption, duplicates, cancellation and retry.
+  - Next, support hashset exchange and longer queue waits, then verify transfers against running iMule 2.3.1.5 and 2.3.3.4. The legacy greeting hash is an identifier only.
 
 - 2026-12-16 — Read-only legacy recovery on `feature/imule-legacy-storage`.
   - Added `download::legacy::recover_part` and `imule_part_inspect`. Prefer the validated primary, fall back to the backup and borrow a verified hashset only for the same file ID and size.

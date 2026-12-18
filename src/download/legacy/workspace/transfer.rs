@@ -21,6 +21,35 @@ impl LegacyWorkspace {
         super::copy_prefix(&path, &path, id.size, false)
     }
 
+    /// A new hashset can identify damage in previously unchecked parts.
+    /// Persist the hashes and corrected gaps in one metadata replacement.
+    pub(in crate::download) fn install_hashset(
+        &self,
+        slot: &str,
+        parts: Vec<[u8; 16]>,
+    ) -> io::Result<Vec<ByteRange>> {
+        let saved = self.edit(
+            slot,
+            |path, mut current| {
+                let record = &mut current.record;
+                if parts.is_empty()
+                    || !record.part_hashes.is_empty()
+                    || !hash::valid_parts(record.file_hash, record.file_size(), &parts)
+                {
+                    return Err(invalid("unexpected or invalid iMule hashset"));
+                }
+                record.part_hashes = parts;
+                let mut checked =
+                    super::reconcile(path, current.record, current.source, current.other_copy)?;
+                let available = checked.available_bytes();
+                checked.record.set_counter(TRANSFERRED, available)?;
+                Ok(checked)
+            },
+            || Ok(()),
+        )?;
+        Ok(saved.record.missing_ranges().to_vec())
+    }
+
     pub(in crate::download) fn set_paused(&self, slot: &str, paused: bool) -> io::Result<()> {
         self.edit(
             slot,

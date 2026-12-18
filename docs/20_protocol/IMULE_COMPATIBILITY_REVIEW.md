@@ -34,8 +34,11 @@ The numbers refer to the findings below. The first group concerns the KAD change
 
 ### Complete peer transfers and mixed-client testing
 
-- [ ] Exchange peer greetings, file status, hashsets and upload queue messages before requesting blocks (7).
-- [ ] Assemble fragmented and compressed blocks within the active reservation. Test slow peers, retries and interrupted transfers (8).
+- [x] Exchange peer greetings, file selection, multipart status and upload acceptance on one bounded stream (7).
+- [x] Split outbound data and assemble plain and compressed blocks within the active reservation. Exercise interrupted transfers and retry on a fresh stream (8).
+- [x] Request and verify missing part hashes for staged downloads. Serve indexed hashsets and exercise queue ranking, promotion and reconnects (7–8).
+- [x] Negotiate opt-in SX1 v3 discovery and validate plain and packed source answers with byte fixtures (7).
+- [ ] Verify both transfer directions and longer queue waits with each reference client on live I2P (7–8).
 - [ ] Check search restrictions, size filtering, notes and publication metadata in both directions (5).
 - [ ] Test both SAM reliability settings and recovery after an extended bridge outage with each iMule version (6).
 
@@ -129,6 +132,30 @@ Both iMule connection managers schedule a delayed restart after losing a server.
 - **Verify** — Run both reference clients against a controlled bridge, with separate keys and private test data. Exercise both reliability options, SAM 3.0 and a later negotiated version, cancellation during a frame, delayed peer lines, bridge outage longer than the first retry, and recovery of both listener and search without manual intervention.
 
 ## File transfers over SAM streams
+
+### Implementation update for findings 7 and 8
+
+Rust-Mule now opens one file per SAM stream. The first message is HELLO (0x29), with a hash length of 16. HELLOANSWER (0x30) starts directly with the hash. Both use a 32-bit tag count. The user hash is a stable checksum of the public transfer destination. It provides no proof of identity. The peer advertises Unicode, compressed data reception, large files and KAD version 8. A required crypt layer, malformed greeting, unnegotiated packed header or bare block request stops the session. Older Rust-Mule builds that skip the greeting will need updating.
+
+The client checks the filename reply against the selected file hash and never uses that name as a local path. For multipart files it checks the 64-bit part count and availability bitmap. Only upload acceptance starts the block phase. The server shares indexed complete files and binds subsequent requests to the selected hash.
+
+**Hashset exchange.** A staged file of at least 9,728,000 bytes with no part hashes requests them using 0x35 before upload admission. The 0x36 answer carries the selected 16-byte ID, a little-endian 64-bit count and the ordered 16-byte hashes. The expected count comes from the file size. Reject counts that either reference client would truncate to 16 bits, mismatched roots and invalid empty trailing hashes at exact multiples. The service rechecks previously unchecked parts before atomically saving the hashes and corrected gaps. Native downloads continue to verify the final file ID. Serving a hashset uses the shared-file index. An old multipart cache entry without hashes or with inconsistent hashes is rebuilt on indexing.
+
+**Optional source discovery.** Set `sam.peer_source_exchange = true` to advertise SX1 version 3 and allow outbound SAM connections to destinations learned from peers. It defaults to false. When KAD has one to three sources and the selected peer advertises version 3, Rust-Mule may request more sources for that file (0x4D) before requesting upload. An answer is optional. The client accepts a single matching 0x4E before admission, plain (0x04) or zlib-packed (0x03). The body is limited to 50,000 bytes. Packed output also cannot exceed ten times the compressed length plus 300 bytes.
+
+After upload acceptance, keep up to 16 distinct hints per file in memory. Skip the answering destination, our own destinations and current KAD sources. Alternate with KAD and try each hint once. Hints expire after 30 minutes, cannot trigger another exchange and never enter the routing table. Track up to 128 files and wait 90 minutes between requests for a given file or destination while tracked. Removing the download or restarting clears its history. On upload, accept a negotiated request for the selected file without redistributing any destinations.
+
+Both versions use `KnownFile.cpp` and `PartFile.cpp` to write a stream destination and user hash per v3 record. `Packet.cpp` keeps the opcode outside the compressed body. SX2 stays disabled because `DownloadClient.cpp` writes a 19-byte standalone request while `ClientTCPSocket.cpp` requires 16 bytes in that handler.
+
+**Queue handling.** The client allows 15 seconds for connection and file negotiation, then a separate 120 seconds and at most 128 rank updates for admission. Up to four independent download sessions can make progress. The server sends a 12-byte 0x47 ranking packet with a one-based 16-bit rank and sends 0x38 when admitted. The first-in, first-out queue defaults to four active uploads, configurable with `sam.max_active_uploads`. The existing SAM stream limit covers active and waiting streams together. The queue allows at most 128 waiters.
+
+When a waiting stream loses its transport, the same SAM destination can reclaim its relative place for the same file for 60 seconds. No slot is held offline. Active transfers keep their slots. Explicit cancellation, wait timeout and process restart discard the position. The service remembers at most 128 disconnected waiters in memory. These limits and ordering are Rust-Mule choices. The reference clients also use credit, priority and callback rules.
+
+**Reference paths.** Both versions use `KnownFile.cpp` for part counts and hashset serialization, `DownloadClient.cpp` for requesting and checking answers, `UploadClient.cpp` for hashsets and ranks, and `UploadQueue.cpp` for admission and rejoining.
+
+The client requests one block at a time, up to four per session. A response has a single deadline inside the lease. Plain fragments can arrive out of order. Matching overlaps count once and conflicting overlaps fail. Compressed packets keep the original start and repeat the total compressed byte count. Only a complete zlib stream matching a live lease and producing exactly the requested bytes can advance progress. The sender uses plain fragments of roughly 10 KiB.
+
+These checks use Rust stream tests and byte fixtures based on both source versions. Exact queue scoring, callbacks, SX2, other packed envelopes, ED2Kv2 and live transfers remain open. The original findings below describe the reviewed snapshot.
 
 ### 7. The peer session starts at the wrong step
 

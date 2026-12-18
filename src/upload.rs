@@ -1,3 +1,4 @@
+pub(crate) mod queue;
 use crate::download::protocol;
 use crate::share::{self, SharedLibrary};
 use crate::transfer_rate::{RollingTransferRate, TransferRateSnapshot};
@@ -87,12 +88,28 @@ pub struct UploadPayloadBuild {
 pub struct UploadService {
     shared_library: Arc<RwLock<SharedLibrary>>,
     activity: Arc<UploadActivityTracker>,
+    queue: Arc<queue::Queue>,
 }
 
 impl UploadService {
     pub fn new(shared_library: Arc<RwLock<SharedLibrary>>) -> Self {
+        Self::with_limit(
+            shared_library,
+            crate::config::SamConfig::default().max_active_uploads,
+        )
+    }
+
+    pub(crate) fn enqueue(&self, peer: Option<&str>, hash: [u8; 16]) -> Option<queue::Ticket> {
+        self.queue.join(peer, hash)
+    }
+
+    pub(crate) fn with_limit(
+        shared_library: Arc<RwLock<SharedLibrary>>,
+        limit: std::num::NonZeroU16,
+    ) -> Self {
         Self {
             shared_library,
+            queue: Arc::new(queue::Queue::new(limit)),
             activity: Arc::new(UploadActivityTracker::default()),
         }
     }
@@ -146,6 +163,16 @@ impl UploadService {
         self.activity.snapshot_all()
     }
 
+    pub(crate) async fn part_hashes(&self, hash: &[u8; 16]) -> Option<Arc<[[u8; 16]]>> {
+        self.shared_library.read().await.part_hashes(hash)
+    }
+
+    pub(crate) async fn shared_name(&self, hash: &[u8; 16]) -> Option<String> {
+        let library = self.shared_library.read().await;
+        let file = library.get_by_hash_hex(&crate::kad::KadId(*hash).to_hex_lower())?;
+        Some(file.relative_path.file_name()?.to_str()?.to_owned())
+    }
+
     pub async fn build_sending_part_payload(
         &self,
         file_hash: &[u8; 16],
@@ -153,6 +180,24 @@ impl UploadService {
         end: u64,
     ) -> io::Result<UploadPayloadBuild> {
         let (end_exclusive, _) = protocol::checked_block_range(start, end)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let block = self.read_block(file_hash, start, end).await?;
+        let payload =
+            protocol::encode_sendingpart_payload(*file_hash, start, end_exclusive, &block)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(UploadPayloadBuild {
+            payload,
+            source: UploadPayloadSource::SharedFile,
+        })
+    }
+
+    pub(crate) async fn read_block(
+        &self,
+        file_hash: &[u8; 16],
+        start: u64,
+        end: u64,
+    ) -> io::Result<Vec<u8>> {
+        protocol::checked_block_range(start, end)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let hash_hex = crate::kad::KadId(*file_hash).to_hex_lower();
         let file = self
@@ -162,18 +207,10 @@ impl UploadService {
             .get_by_hash_hex(&hash_hex)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file is not shared"))?;
-        let block =
-            tokio::task::spawn_blocking(move || share::read_shared_block(&file, start, end))
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
-        let payload =
-            protocol::encode_sendingpart_payload(*file_hash, start, end_exclusive, &block)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        Ok(UploadPayloadBuild {
-            payload,
-            source: UploadPayloadSource::SharedFile,
-        })
+        tokio::task::spawn_blocking(move || share::read_shared_block(&file, start, end))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
     }
 }
 

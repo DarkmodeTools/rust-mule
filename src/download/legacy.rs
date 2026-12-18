@@ -10,6 +10,7 @@ pub use workspace::LegacyWorkspace;
 pub(crate) use workspace::check_native_directory;
 
 use super::{ByteRange, hash::PART_SIZE};
+#[cfg(test)]
 use crate::kad::md4;
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind, Result};
@@ -160,17 +161,11 @@ impl Record {
     }
 
     fn check_hashes(&self, known: bool) -> Result<()> {
-        let full = self.size / PART_SIZE as u64;
-        let expected = if full == 0 { 0 } else { full + 1 };
-        if self.part_hashes.is_empty() && (!known || expected == 0) {
+        if self.part_hashes.is_empty() && !known {
             // Incomplete downloads may still be waiting for a hashset.
             return Ok(());
         }
-        if self.part_hashes.len() as u64 != expected
-            || (self.size.is_multiple_of(PART_SIZE as u64)
-                && self.part_hashes.last() != Some(&md4::digest(&[])))
-            || md4::digest(self.part_hashes.as_flattened()) != self.file_hash
-        {
+        if !super::hash::valid_parts(self.file_hash, self.size, &self.part_hashes) {
             return Err(invalid("inconsistent eD2k hashset"));
         }
         Ok(())

@@ -4,7 +4,25 @@
 use crate::kad::md4::Md4;
 use std::io::{self, Read};
 
-pub(super) const PART_SIZE: usize = 9_728_000;
+pub(crate) const PART_SIZE: usize = 9_728_000;
+
+/// Both iMule readers consume a u64 count but store it in a u16.
+/// A complete multiple includes the trailing empty digest.
+pub(crate) fn part_count(size: u64) -> Option<usize> {
+    let full = size / PART_SIZE as u64;
+    if full == 0 {
+        return Some(0);
+    }
+    u16::try_from(full + 1).ok().map(usize::from)
+}
+
+pub(crate) fn valid_parts(id: [u8; 16], size: u64, parts: &[[u8; 16]]) -> bool {
+    use crate::kad::md4::digest;
+    part_count(size) == Some(parts.len())
+        && (parts.is_empty()
+            || ((!size.is_multiple_of(PART_SIZE as u64) || parts.last() == Some(&digest(&[])))
+                && digest(parts.as_flattened()) == id))
+}
 
 /// Hash a stream with bounded memory, including the trailing empty part for
 /// exact multiples of PART_SIZE. A shorter single part uses its own digest.
@@ -12,7 +30,7 @@ pub fn file_id(input: impl Read) -> io::Result<[u8; 16]> {
     file_id_with_parts(input, |_| {})
 }
 
-pub(super) fn file_id_with_parts(
+pub(crate) fn file_id_with_parts(
     mut input: impl Read,
     mut on_part: impl FnMut([u8; 16]),
 ) -> io::Result<[u8; 16]> {

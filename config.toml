@@ -15,6 +15,10 @@ forward_host = "127.0.0.1"
 forward_port = 0
 # Timeout (seconds) for SAM control channel operations.
 control_timeout_secs = 120
+# Concurrent uploads. Other accepted peers wait in FIFO order.
+max_active_uploads = 4
+# Ask compatible peers for alternate I2P sources for the selected download.
+peer_source_exchange = false
 
 [kad]
 # Runtime bootstrap nodes file path (relative to `general.data_dir` unless absolute).

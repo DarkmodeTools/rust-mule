@@ -14,7 +14,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub type Result<T> = std::result::Result<T, DownloadError>;
-const INFLIGHT_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const INFLIGHT_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESERVE_BLOCKS_PER_CALL: usize = 128;
 const MAX_INFLIGHT_LEASES_PER_PEER: usize = 32;
 const MAX_INFLIGHT_LEASES_PER_DOWNLOAD: usize = 256;
@@ -176,9 +176,36 @@ pub enum DownloadCommand {
 #[derive(Clone)]
 pub struct DownloadServiceHandle {
     tx: mpsc::Sender<DownloadCommand>,
+    hashsets: Option<mpsc::Sender<imule::HashsetRequest>>,
 }
 
 impl DownloadServiceHandle {
+    /// Query a staged slot, or install a solicited set before reserving bytes.
+    /// Native downloads keep their whole-file verification path.
+    pub(crate) async fn peer_hashset(
+        &self,
+        part_number: u16,
+        id: [u8; 16],
+        size: u64,
+        parts: Option<Vec<[u8; 16]>>,
+    ) -> Result<bool> {
+        let Some(sender) = &self.hashsets else {
+            return Ok(false);
+        };
+        let (reply, rx) = oneshot::channel();
+        sender
+            .send(imule::HashsetRequest {
+                part_number,
+                id,
+                size,
+                parts,
+                reply,
+            })
+            .await
+            .map_err(|_| DownloadError::ChannelClosed)?;
+        rx.await.map_err(|_| DownloadError::ChannelClosed)?
+    }
+
     pub async fn ping(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -523,7 +550,7 @@ impl DownloadServiceHandle {
                 }
             }
         });
-        Self { tx }
+        Self { tx, hashsets: None }
     }
 }
 
@@ -576,7 +603,7 @@ pub async fn start_service(mut cfg: DownloadServiceConfig) -> Result<RunningServ
 fn launch(
     cfg: DownloadServiceConfig,
     recovered: Vec<RecoveredDownload>,
-    legacy: Option<imule::Workspace>,
+    legacy: Option<imule::Opened>,
 ) -> RunningService {
     let recovered_count = recovered.len();
     let (tx, rx) = mpsc::channel(128);
@@ -594,10 +621,12 @@ fn launch(
         reserve_empty_no_missing_total: 0,
         started_at,
     });
+    let (hash_tx, hash_rx) = mpsc::channel(2);
+    let hashsets = legacy.is_some().then_some(hash_tx);
     let join = tokio::spawn(run_service(
-        rx, status_tx, started_at, recovered, cfg, legacy,
+        rx, status_tx, started_at, recovered, cfg, legacy, hash_rx,
     ));
-    (DownloadServiceHandle { tx }, status_rx, join)
+    (DownloadServiceHandle { tx, hashsets }, status_rx, join)
 }
 
 async fn ensure_dirs(cfg: &DownloadServiceConfig) -> Result<()> {
@@ -622,7 +651,8 @@ async fn run_service(
     started_at: Instant,
     recovered: Vec<RecoveredDownload>,
     cfg: DownloadServiceConfig,
-    legacy: Option<imule::Workspace>,
+    mut legacy: Option<imule::Opened>,
+    mut hash_rx: mpsc::Receiver<imule::HashsetRequest>,
 ) -> Result<()> {
     let DownloadServiceConfig {
         download_dir,
@@ -646,7 +676,7 @@ async fn run_service(
         downloads.insert(
             met.part_number,
             ManagedDownload {
-                legacy: legacy.clone(),
+                legacy: legacy.as_ref().map(|opened| opened.workspace.clone()),
                 met_path: r.met_path,
                 part_path: r.part_path,
                 met,
@@ -668,6 +698,9 @@ async fn run_service(
 
     loop {
         tokio::select! {
+            Some(request) = hash_rx.recv(), if legacy.is_some() => {
+                imule::hashset_request(request,&mut downloads,&mut legacy).await;
+            }
             _ = timeout_tick.tick() => {
                 let changed = process_timeouts(&mut downloads).await?;
                 let finalized = finalize_completed_downloads(
@@ -1552,39 +1585,38 @@ async fn ingest_inbound_packet(
                     "compressedpart file hash mismatch".to_string(),
                 ));
             }
-            if p.unpacked_len == 0 {
+            if p.compressed_total() == 0 || p.compressed_data.len() != p.compressed_total() {
                 return Err(DownloadError::InvalidInput(
-                    "compressedpart unpacked_len must be > 0".to_string(),
+                    "compressedpart length mismatch".into(),
                 ));
             }
-            let decompressed =
-                crate::kad::packed::inflate_zlib(&p.compressed_data, p.unpacked_len as usize)
-                    .map_err(|e| {
-                        DownloadError::InvalidInput(format!(
-                            "invalid compressedpart zlib payload: {e}"
-                        ))
-                    })?;
-            if decompressed.len() != p.unpacked_len as usize {
-                return Err(DownloadError::InvalidInput(format!(
-                    "compressedpart unpacked_len mismatch: declared={}, actual={}",
-                    p.unpacked_len,
-                    decompressed.len()
-                )));
-            }
-            let end = p
-                .start
-                .checked_add(u64::from(p.unpacked_len))
-                .and_then(|v| v.checked_sub(1))
+            // Never inflate before authorizing this peer, offset and output bound.
+            let block = d
+                .leases
+                .iter()
+                .find(|lease| {
+                    lease.peer_id == peer_id
+                        && lease.range.start == p.start
+                        && lease.deadline > Instant::now()
+                })
                 .ok_or_else(|| {
-                    DownloadError::InvalidInput("compressedpart range overflow".to_string())
+                    DownloadError::InvalidInput(
+                        "compressed block is not leased by this peer".into(),
+                    )
+                })?
+                .range;
+            let (_, limit) = protocol::checked_block_range(block.start, block.end)
+                .map_err(|e| DownloadError::InvalidInput(e.to_string()))?;
+            let data =
+                crate::kad::packed::inflate_transfer(&p.compressed_data, limit).map_err(|e| {
+                    DownloadError::InvalidInput(format!("invalid compressedpart zlib payload: {e}"))
                 })?;
-            (
-                BlockRange {
-                    start: p.start,
-                    end,
-                },
-                decompressed,
-            )
+            if data.len() != limit {
+                return Err(DownloadError::InvalidInput(
+                    "compressedpart does not fill its lease".into(),
+                ));
+            }
+            (block, data)
         }
         other => {
             return Err(DownloadError::InvalidInput(format!(
@@ -2967,7 +2999,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&hex_hash(HELLO_HASH));
         payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.extend_from_slice(&5u32.to_le_bytes());
+        payload.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         payload.extend_from_slice(&compressed);
 
         let got = handle
@@ -3206,7 +3238,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&hex_hash("0123456789abcdef0123456789abcdef"));
         payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.extend_from_slice(&5u32.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
         payload.extend_from_slice(b"not-zlib");
 
         let err = handle

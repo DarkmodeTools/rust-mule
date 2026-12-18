@@ -86,12 +86,13 @@ download_storage = "imule"
 The service holds the workspace lock until shutdown, even with an empty queue. It rechecks each manifest slot and rejects ambiguous numeric slot names such as `1` and `001` together. Slot numbers must be 1 through 65535. A missing, busy or invalid workspace fails startup. There is no automatic fallback. The service leaves the native queue and its known-file index alone. Switch back to `native` with the application stopped.
 
 - Only previously staged slots can run. Pause and resume persist the status tag. Create, cancel and delete are unavailable in this mode. Keep both clients from writing the same files at once.
+- For staged files of at least one full part, the transfer session asks for missing part hashes before requesting blocks. The service verifies the count and root, rechecks completed parts, then commits the validated hashes and repaired gap map together. A malformed answer stops the session. An existing validated hashset survives restart.
 - A reservation remains a gap on disk. Only a matching live peer lease with actual payload bytes can advance the download. The writer syncs the payload, checks newly completed parts when hashes are available, updates the gaps and transferred byte count, then rotates the metadata. A failed check reopens damaged ranges. After a crash, a block without committed metadata can be requested again.
 - Completion checks the length and eD2k ID of the staged file and an independent copy before publishing it under `data_dir/incoming`. A conflicting file gets to keep its name. Publication requires hard link support in the incoming directory. The temporary copy disappears after publication. Keep enough free space for the staged payload and the output. On non-Unix systems allow space for an additional temporary payload copy during startup.
 - The service retains the staged files and records completed IDs and sizes in the workspace's binary `known.met`. If interrupted after publishing, it can verify the existing output and finish recording it on restart. A verified slot already recorded there stays out of the queue even if its output was subsequently moved. An invalid index stops startup. Keep the workspace index separate from any original known-file database.
 
 ## Remaining interoperability checks
 
-Test handoff and recovery in both directions with iMule 2.3.1.5 and 2.3.3.4. The storage tests use synthetic peer packets. The peer greeting, fragmented responses, split and hybrid records, seed interpretation and AICH recovery still need work.
+Test handoff and recovery in both directions with iMule 2.3.1.5 and 2.3.3.4. The storage tests include a multipart exchange between two Rust-Mule peers over an in-memory stream. Live iMule transfer tests, split and hybrid records, seed interpretation and AICH recovery remain open.
 
 See the [compatibility review](../20_protocol/IMULE_COMPATIBILITY_REVIEW.md) for reference layouts and outstanding tests.

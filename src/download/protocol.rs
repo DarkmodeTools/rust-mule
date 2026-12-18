@@ -27,8 +27,16 @@ pub struct SendingPartPayload {
 pub struct CompressedPartPayload {
     pub file_hash: Ed2kFileHash,
     pub start: u64,
+    /// Historical field name. The wire value is the total compressed
+    /// length, repeated on each fragment, never an output allocation size.
     pub unpacked_len: u32,
     pub compressed_data: Vec<u8>,
+}
+
+impl CompressedPartPayload {
+    pub(crate) fn compressed_total(&self) -> usize {
+        self.unpacked_len as usize
+    }
 }
 
 #[derive(Debug)]
@@ -388,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_compressedpart_rejects_unpacked_too_large() {
+    fn decode_compressedpart_rejects_total_too_large() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&[0x22; 16]);
         payload.extend_from_slice(&0u64.to_le_bytes());

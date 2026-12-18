@@ -1,8 +1,10 @@
+use crate::download::hash::{file_id_with_parts, part_count, valid_parts};
 use crate::kad::KadId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub struct SharedLibraryFile {
 pub struct SharedLibrary {
     files: Vec<SharedLibraryFile>,
     by_hash: HashMap<String, usize>,
+    hashsets: HashMap<[u8; 16], Arc<[[u8; 16]]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,10 @@ pub struct SharedLibraryBuild {
 }
 
 impl SharedLibrary {
+    pub(crate) fn part_hashes(&self, id: &[u8; 16]) -> Option<Arc<[[u8; 16]]>> {
+        self.hashsets.get(id).cloned()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -214,8 +221,8 @@ pub fn enumerate_shared_files(roots: &[SharedRoot]) -> Result<Vec<SharedFile>> {
 pub fn index_shared_files(roots: &[SharedRoot]) -> Result<SharedLibrary> {
     let mut library = SharedLibrary::default();
     for file in enumerate_shared_files(roots)? {
-        let file_hash_md4_hex = hash_file_ed2k(&file.canonical_path)?.to_hex_lower();
-        insert_library_file(&mut library, file, file_hash_md4_hex);
+        let (id, parts) = hash_file_ed2k(&file.canonical_path)?;
+        insert_library_file(&mut library, file, id.to_hex_lower(), parts);
     }
     Ok(library)
 }
@@ -238,7 +245,13 @@ pub async fn load_or_rebuild_shared_library(
                 entry.file_size == file.file_size
                     && entry.modified_unix_secs == file.modified_unix_secs
                     && entry.modified_subsec_nanos == file.modified_subsec_nanos
-                    && KadId::from_hex(&entry.file_hash_md4_hex).is_ok()
+                    && KadId::from_hex(&entry.file_hash_md4_hex).is_ok_and(|id| {
+                        if part_count(file.file_size).is_none() {
+                            entry.parts.is_empty()
+                        } else {
+                            valid_parts(id.0, file.file_size, &entry.parts)
+                        }
+                    })
             }) {
             reused_entries += 1;
             tracing::info!(
@@ -247,12 +260,7 @@ pub async fn load_or_rebuild_shared_library(
                 size = file.file_size,
                 "shared library cache reused file hash"
             );
-            SharedLibraryCacheEntry {
-                file_size: file.file_size,
-                modified_unix_secs: file.modified_unix_secs,
-                modified_subsec_nanos: file.modified_subsec_nanos,
-                file_hash_md4_hex: entry.file_hash_md4_hex.clone(),
-            }
+            entry.clone()
         } else {
             if let Some(entry) = cache
                 .as_ref()
@@ -271,7 +279,8 @@ pub async fn load_or_rebuild_shared_library(
                 );
             }
             hashed_entries += 1;
-            let hash = hash_file_ed2k(&file.canonical_path)?.to_hex_lower();
+            let (id, parts) = hash_file_ed2k(&file.canonical_path)?;
+            let hash = id.to_hex_lower();
             tracing::info!(
                 path = %file.relative_path.display(),
                 hash = %hash,
@@ -283,10 +292,16 @@ pub async fn load_or_rebuild_shared_library(
                 modified_unix_secs: file.modified_unix_secs,
                 modified_subsec_nanos: file.modified_subsec_nanos,
                 file_hash_md4_hex: hash,
+                parts,
             }
         };
         cache_entries.insert(file.canonical_path.clone(), cache_entry.clone());
-        insert_library_file(&mut library, file, cache_entry.file_hash_md4_hex);
+        insert_library_file(
+            &mut library,
+            file,
+            cache_entry.file_hash_md4_hex,
+            cache_entry.parts,
+        );
     }
 
     store_index_cache(cache_path, &cache_entries).await;
@@ -421,20 +436,34 @@ fn canonicalize_runtime_dir(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn hash_file_ed2k(path: &Path) -> Result<KadId> {
+fn hash_file_ed2k(path: &Path) -> Result<(KadId, Vec<[u8; 16]>)> {
     let mut file = std::fs::File::open(path).map_err(|source| ShareError::OpenFile {
         path: path.to_path_buf(),
         source,
     })?;
-    let digest =
-        crate::download::hash::file_id(&mut file).map_err(|source| ShareError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(KadId(digest))
+    // Retain hashes during indexing. A wire request never starts disk hashing.
+    let mut parts = Vec::new();
+    let digest = file_id_with_parts(&mut file, |part| {
+        if parts.len() <= usize::from(u16::MAX) {
+            parts.push(part);
+        }
+    })
+    .map_err(|source| ShareError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if parts.len() > usize::from(u16::MAX) {
+        parts.clear();
+    }
+    Ok((KadId(digest), parts))
 }
 
-fn insert_library_file(library: &mut SharedLibrary, file: SharedFile, file_hash_md4_hex: String) {
+fn insert_library_file(
+    library: &mut SharedLibrary,
+    file: SharedFile,
+    file_hash_md4_hex: String,
+    parts: Vec<[u8; 16]>,
+) {
     if let Some(existing_idx) = library.by_hash.get(&file_hash_md4_hex).copied() {
         let existing = &library.files[existing_idx];
         tracing::warn!(
@@ -458,6 +487,9 @@ fn insert_library_file(library: &mut SharedLibrary, file: SharedFile, file_hash_
             return;
         }
     };
+    if !parts.is_empty() && valid_parts(file_id.0, file.file_size, &parts) {
+        library.hashsets.insert(file_id.0, parts.into());
+    }
     library.by_hash.insert(file_hash_md4_hex.clone(), idx);
     library.files.push(SharedLibraryFile {
         root_index: file.root_index,
@@ -501,6 +533,8 @@ struct SharedLibraryCacheEntry {
     modified_unix_secs: u64,
     modified_subsec_nanos: u32,
     file_hash_md4_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<[u8; 16]>,
 }
 
 async fn load_index_cache(path: &Path) -> Option<SharedLibraryCache> {

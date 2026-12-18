@@ -378,3 +378,42 @@ fn closing_a_bad_multipart_range_preserves_other_gaps_and_known_hashes() {
         .unwrap();
     assert_eq!(ws.known().unwrap().records[0].part_hashes, hashes);
 }
+
+#[test]
+fn newly_learned_hashes_reopen_a_previously_unchecked_part() {
+    let f = Fixture::new();
+    let first = crate::download::hash::PART_SIZE as u64;
+    let parts = vec![[7; 16], md4::digest(b"x")];
+    let hash = md4::digest(parts.as_flattened());
+    let original = Record::new(
+        1,
+        hash,
+        "damaged",
+        first + 1,
+        &[ByteRange {
+            start: first,
+            end: first,
+        }],
+    )
+    .unwrap();
+    fs::write(f.src("met"), encode_part(&original).unwrap()).unwrap();
+    fs::File::create(f.source.join("001.part"))
+        .unwrap()
+        .set_len(first)
+        .unwrap();
+    let ws = f.stage().unwrap();
+    let before = fs::read(f.dst("met")).unwrap();
+    let gaps = ws.install_hashset("001", parts.clone()).unwrap();
+    assert_eq!(
+        gaps,
+        [ByteRange {
+            start: 0,
+            end: first
+        }]
+    );
+    assert_eq!(fs::read(f.dst("met.bak")).unwrap(), before);
+    let saved = decode_part(&fs::read(f.dst("met")).unwrap()).unwrap();
+    assert_eq!(saved.part_hashes, parts);
+    assert_eq!(saved.missing_ranges(), gaps);
+    assert!(ws.install_hashset("001", parts).is_err());
+}
