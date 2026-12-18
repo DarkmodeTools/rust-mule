@@ -1255,7 +1255,7 @@ pub(super) async fn handle_inbound_impl(
                             from = %crate::i2p::b64::short(&from_dest_b64),
                             key = %res.key.to_hex_lower(),
                             load = res.load,
-                            "got PUBLISH_RES (key) ack; publish job complete"
+                            "got PUBLISH_RES (key) first acknowledgement"
                         );
                     } else {
                         tracing::debug!(

@@ -1735,3 +1735,5 @@ async fn empty_search_is_terminal_and_repeat_pages_are_bounded() {
             .is_err()
     );
 }
+
+mod discovery;

@@ -26,6 +26,7 @@ fn source_probe_state_mut_impl(
     svc.source_probe_by_file
         .entry(file)
         .or_insert_with(|| SourceProbeState {
+            recent_search_peers: Vec::new(),
             first_publish_sent_at: None,
             first_search_sent_at: None,
             first_publish_res_at: None,
